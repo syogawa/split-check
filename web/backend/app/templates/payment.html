@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Оплата доли — Комната $room_id</title>
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body data-page="payment" data-room-id="$room_id" data-participant-id="$participant_id">
+  <main class="container">
+    <header class="card hero-card">
+      <div class="hero-top">
+        <span class="badge">Комната $room_id</span>
+        <span class="pill-muted" id="pay-status-badge">Ожидает оплаты</span>
+      </div>
+      <h1>Оплата по ГОСТ QR</h1>
+      <p class="muted">Участник: <strong id="pay-participant-name">—</strong></p>
+    </header>
+
+    <section class="card qr-card">
+      <span class="muted small">Сумма к переводу</span>
+      <div class="owed-amount" id="pay-amount">0.00 ₽</div>
+      <div class="qr-frame">
+        <img id="qr-image" class="qr-image" alt="Платёжный QR-код по ГОСТ Р 56042-2014" />
+      </div>
+      <p class="muted small" id="pay-purpose">Отсканируйте QR-код в приложении банка</p>
+      <div class="actions-stack">
+        <button id="confirm-pay-btn" class="btn btn-primary btn-block" type="button">Я оплатил</button>
+        <a class="btn btn-secondary btn-block" href="/r/$room_id">Назад к чеку</a>
+      </div>
+    </section>
+  </main>
+  <script src="/static/js/room.js"></script>
+</body>
+</html>

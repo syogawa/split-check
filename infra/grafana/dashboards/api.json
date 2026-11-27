@@ -1,0 +1,35 @@
+{
+  "id": null,
+  "uid": "splitbill-api",
+  "title": "SplitBill Backend API",
+  "tags": ["splitbill", "fastapi"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Backend Health",
+      "targets": [
+        {
+          "expr": "up{job=\"splitbill-backend\"}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "HTTP Requests / sec",
+      "targets": [
+        {
+          "expr": "rate(http_requests_total[1m])",
+          "refId": "A"
+        }
+      ],
+      "gridPos": { "h": 6, "w": 18, "x": 6, "y": 0 }
+    }
+  ]
+}

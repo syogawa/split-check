@@ -1,9 +1,9 @@
-"""In-memory storage for FairSplit rooms."""
+"""In-memory storage for FairSplit / SplitBill rooms."""
 
-from decimal import Decimal, ROUND_HALF_UP
 import secrets
 
 from app.schemas import Participant, PaymentDetails, ReceiptItem, RoomState
+from app.services.split import calculate_total_amount, recalculate_shares
 
 # Алфавит без визуально похожих символов (0/O, 1/I)
 _ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -23,11 +23,7 @@ class ParticipantNotFoundError(LookupError):
 
 
 class InMemoryRoomStorage:
-    """In-memory хранилище комнат на время хакатона.
-
-    В продакшене может быть заменено на Redis или PostgreSQL без изменения
-    сигнатур публичных методов.
-    """
+    """In-memory хранилище комнат с расчётом долей через app.services.split."""
 
     def __init__(self) -> None:
         self._rooms: dict[str, RoomState] = {}
@@ -40,34 +36,6 @@ class InMemoryRoomStorage:
             )
             if code not in self._rooms:
                 return code
-
-    @staticmethod
-    def _to_kopecks(amount_rub: Decimal) -> int:
-        """Переводит рубли в целое число копеек с банковским/арифметическим округлением."""
-        return int((amount_rub * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-
-    def _recalculate_shares(self, room: RoomState) -> None:
-        """Пересчитывает total_owed для всех участников без потери копеек."""
-        owed_kopecks: dict[str, int] = {p.id: 0 for p in room.participants}
-
-        for item in room.items:
-            if not item.claimed_by:
-                continue
-
-            item_total_rub = Decimal(str(item.price)) * Decimal(str(item.quantity))
-            item_kopecks = self._to_kopecks(item_total_rub)
-            claimants_count = len(item.claimed_by)
-            base_share, remainder = divmod(item_kopecks, claimants_count)
-
-            for idx, participant_id in enumerate(item.claimed_by):
-                extra_kopeck = 1 if idx < remainder else 0
-                owed_kopecks[participant_id] = (
-                    owed_kopecks.get(participant_id, 0) + base_share + extra_kopeck
-                )
-
-        for participant in room.participants:
-            kopecks = owed_kopecks.get(participant.id, 0)
-            participant.total_owed = round(kopecks / 100, 2)
 
     @staticmethod
     def _normalize_room_id(room_id: str) -> str:
@@ -104,22 +72,17 @@ class InMemoryRoomStorage:
         room = self._rooms.get(self._normalize_room_id(room_id))
         if room is None:
             return None
-        self._recalculate_shares(room)
+        recalculate_shares(room.items, room.participants)
         return room
 
     def save_items(self, room_id: str, items: list[ReceiptItem]) -> RoomState:
         """Сохраняет распознанные позиции чека в комнату и обновляет общую сумму."""
         room = self._get_room_or_raise(room_id)
         room.items = list(items)
-
-        total_rub = sum(
-            (Decimal(str(item.price)) * Decimal(str(item.quantity)) for item in room.items),
-            start=Decimal("0"),
-        )
-        room.total_amount = round(self._to_kopecks(total_rub) / 100, 2)
+        room.total_amount = calculate_total_amount(room.items)
         for participant in room.participants:
             participant.is_paid = False
-        self._recalculate_shares(room)
+        recalculate_shares(room.items, room.participants)
         return room
 
     def toggle_claim(
@@ -160,7 +123,7 @@ class InMemoryRoomStorage:
         else:
             target_item.claimed_by.append(participant_id)
 
-        self._recalculate_shares(room)
+        recalculate_shares(room.items, room.participants)
         for p in room.participants:
             if p.total_owed != previous_owed.get(p.id, 0.0):
                 p.is_paid = False
@@ -175,8 +138,11 @@ class InMemoryRoomStorage:
         )
         if participant is None:
             raise ParticipantNotFoundError(
-                f"Participant '{participant_id}' not found in room '{room_id}'"
+                f"Participant '{participant_id}' not found in room '{room.room_id}'"
             )
 
         participant.is_paid = True
         return room
+
+
+storage = InMemoryRoomStorage()

@@ -1,4 +1,4 @@
-"""Pydantic v2 data contracts for the FairSplit API."""
+"""Pydantic v2 data contracts for the FairSplit / SplitBill API."""
 
 from pydantic import BaseModel, Field
 
@@ -156,3 +156,24 @@ class HealthResponse(BaseModel):
 
     status: str = Field(default="ok", description="Состояние сервиса")
     service: str = Field(default="FairSplit", description="Название сервиса")
+
+
+class GuestAuthRequest(BaseModel):
+    """Запрос на получение гостевой сессии."""
+
+    name: str = Field(..., min_length=1, description="Отображаемое имя пользователя")
+
+
+class GuestAuthResponse(BaseModel):
+    """Ответ с гостевым идентификатором участника."""
+
+    participant_id: str = Field(..., description="Сгенерированный ID участника")
+    name: str = Field(..., description="Отображаемое имя")
+
+
+class PaymentWebhookPayload(BaseModel):
+    """Входящий webhook от платёжного провайдера."""
+
+    room_id: str = Field(..., min_length=1, description="Код комнаты")
+    participant_id: str = Field(..., min_length=1, description="ID участника")
+    status: str = Field(default="paid", description="Статус платежа")

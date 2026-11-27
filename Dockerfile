@@ -8,7 +8,8 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app ./app
+COPY web/backend/app ./app
+COPY web/backend/scripts ./scripts
 
 EXPOSE 8000
 

@@ -1,4 +1,4 @@
-"""Integration tests for the FairSplit backend API."""
+"""Integration tests for the SplitBill (FairSplit) backend API v1 and guest web."""
 
 import base64
 from decimal import Decimal
@@ -7,12 +7,13 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
+import httpx
 from PIL import Image
 import pytest
 
 from app.config import settings
 from app.main import app, storage
-from app.services.receipt_parser import _compress_image
+from app.services.ocr import _compress_image
 
 
 @pytest.fixture(autouse=True)
@@ -21,12 +22,14 @@ def _reset_storage_and_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     storage._rooms.clear()
     monkeypatch.setattr(settings, "llm_api_key", "test-api-key")
     monkeypatch.setattr(settings, "llm_base_url", "https://api.example.com/v1")
-    monkeypatch.setattr(settings, "llm_model", "gpt-4o-mini")
+    monkeypatch.setattr(settings, "llm_model", "google/gemini-2.5-flash")
+    monkeypatch.setattr(settings, "storage_backend", "local")
+    monkeypatch.setattr(settings, "queue_backend", "inline")
 
 
 @pytest.fixture()
 def client() -> TestClient:
-    """Возвращает TestClient для FastAPI приложения FairSplit."""
+    """Возвращает TestClient для FastAPI приложения SplitBill."""
     return TestClient(app)
 
 
@@ -54,7 +57,7 @@ def _make_test_image_bytes(
 
 def _create_test_room(client: TestClient) -> dict:
     response = client.post(
-        "/api/rooms",
+        "/api/v1/rooms",
         json={
             "owner_name": "Алексей",
             "payment_details": SAMPLE_PAYMENT_DETAILS,
@@ -67,6 +70,7 @@ def _create_test_room(client: TestClient) -> dict:
 def _mock_httpx_post(llm_content: str) -> AsyncMock:
     """Создаёт мок ответа httpx.AsyncClient.post с заданным content от Vision LLM."""
     mock_response = MagicMock()
+    mock_response.status_code = 200
     mock_response.raise_for_status.return_value = None
     mock_response.json.return_value = {
         "choices": [
@@ -91,11 +95,11 @@ def test_create_room_and_verify_details(client: TestClient) -> None:
     assert created["participants"] == []
     assert created["total_amount"] == 0.0
 
-    get_resp = client.get(f"/api/rooms/{created['room_id']}")
+    get_resp = client.get(f"/api/v1/rooms/{created['room_id']}")
     assert get_resp.status_code == 200
     assert get_resp.json() == created
 
-    not_found_resp = client.get("/api/rooms/NOPE99")
+    not_found_resp = client.get("/api/v1/rooms/NOPE99")
     assert not_found_resp.status_code == 404
 
 
@@ -111,11 +115,11 @@ def test_upload_receipt_parses_llm_response(client: TestClient) -> None:
     llm_raw_content = f"```json\n{json.dumps(llm_items, ensure_ascii=False)}\n```"
 
     with patch(
-        "app.services.receipt_parser.httpx.AsyncClient.post",
+        "app.services.ocr.httpx.AsyncClient.post",
         new=_mock_httpx_post(llm_raw_content),
     ):
         response = client.post(
-            f"/api/rooms/{room_id}/receipt",
+            f"/api/v1/rooms/{room_id}/receipt",
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
 
@@ -128,8 +132,66 @@ def test_upload_receipt_parses_llm_response(client: TestClient) -> None:
     assert data["items"][1]["name"] == "Лимонад"
     assert data["items"][1]["price"] == 150.5
     assert data["items"][1]["quantity"] == 2.0
-    # 100.0 * 1 + 150.5 * 2 = 401.0
     assert data["total_amount"] == 401.0
+
+
+def test_upload_receipt_retries_on_429(client: TestClient) -> None:
+    """OCR сервис повторяет запрос при HTTP 429 и возвращает распарсенные позиции."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+
+    rate_limit_resp = MagicMock()
+    rate_limit_resp.status_code = 429
+
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.raise_for_status.return_value = None
+    ok_resp.json.return_value = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        [{"name": "Паста", "price": 520.0, "quantity": 1}],
+                        ensure_ascii=False,
+                    )
+                }
+            }
+        ]
+    }
+
+    mock_post = AsyncMock(side_effect=[rate_limit_resp, ok_resp])
+    with (
+        patch("app.services.ocr.httpx.AsyncClient.post", new=mock_post),
+        patch("app.services.ocr.asyncio.sleep", new=AsyncMock()),
+    ):
+        response = client.post(
+            f"/api/v1/rooms/{room_id}/receipt",
+            files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
+        )
+
+    assert response.status_code == 200
+    assert mock_post.await_count == 2
+    assert response.json()["items"][0]["name"] == "Паста"
+
+
+def test_upload_receipt_timeout_uses_fallback_mock(client: TestClient) -> None:
+    """При таймауте Vision API возвращается fallback-мок (200 вместо 422)."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+
+    with patch(
+        "app.services.ocr.httpx.AsyncClient.post",
+        new=AsyncMock(side_effect=httpx.ReadTimeout("timeout")),
+    ):
+        response = client.post(
+            f"/api/v1/rooms/{room_id}/receipt",
+            files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert len(data["items"]) >= 1
+    assert data["total_amount"] > 0
 
 
 def test_upload_receipt_handles_invalid_llm_json(client: TestClient) -> None:
@@ -138,11 +200,11 @@ def test_upload_receipt_handles_invalid_llm_json(client: TestClient) -> None:
     room_id = room["room_id"]
 
     with patch(
-        "app.services.receipt_parser.httpx.AsyncClient.post",
+        "app.services.ocr.httpx.AsyncClient.post",
         new=_mock_httpx_post("Извините, я не смог прочитать чек {broken json"),
     ):
         response = client.post(
-            f"/api/rooms/{room_id}/receipt",
+            f"/api/v1/rooms/{room_id}/receipt",
             files={
                 "file": (
                     "receipt.png",
@@ -167,11 +229,11 @@ def test_split_item_among_three_participants_preserves_kopecks(
         {"name": "Пицца на компанию", "price": 100.0, "quantity": 1},
     ]
     with patch(
-        "app.services.receipt_parser.httpx.AsyncClient.post",
+        "app.services.ocr.httpx.AsyncClient.post",
         new=_mock_httpx_post(json.dumps(llm_items, ensure_ascii=False)),
     ):
         upload_resp = client.post(
-            f"/api/rooms/{room_id}/receipt",
+            f"/api/v1/rooms/{room_id}/receipt",
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
     assert upload_resp.status_code == 200
@@ -184,7 +246,7 @@ def test_split_item_among_three_participants_preserves_kopecks(
     ]
     for pid, pname in participants:
         claim_resp = client.post(
-            f"/api/rooms/{room_id}/claim",
+            f"/api/v1/rooms/{room_id}/claim",
             json={
                 "item_id": item_id,
                 "participant_id": pid,
@@ -193,7 +255,7 @@ def test_split_item_among_three_participants_preserves_kopecks(
         )
         assert claim_resp.status_code == 200
 
-    room_resp = client.get(f"/api/rooms/{room_id}")
+    room_resp = client.get(f"/api/v1/rooms/{room_id}")
     assert room_resp.status_code == 200
     room_data = room_resp.json()
 
@@ -212,18 +274,18 @@ def test_generate_gost_qr_and_confirm_payment(client: TestClient) -> None:
         {"name": "Стейк", "price": 1250.5, "quantity": 1},
     ]
     with patch(
-        "app.services.receipt_parser.httpx.AsyncClient.post",
+        "app.services.ocr.httpx.AsyncClient.post",
         new=_mock_httpx_post(json.dumps(llm_items, ensure_ascii=False)),
     ):
         upload_resp = client.post(
-            f"/api/rooms/{room_id}/receipt",
+            f"/api/v1/rooms/{room_id}/receipt",
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
     assert upload_resp.status_code == 200
     item_id = upload_resp.json()["items"][0]["id"]
 
     claim_resp = client.post(
-        f"/api/rooms/{room_id}/claim",
+        f"/api/v1/rooms/{room_id}/claim",
         json={
             "item_id": item_id,
             "participant_id": "p1",
@@ -232,7 +294,7 @@ def test_generate_gost_qr_and_confirm_payment(client: TestClient) -> None:
     )
     assert claim_resp.status_code == 200
 
-    qr_resp = client.get(f"/api/rooms/{room_id}/pay/p1")
+    qr_resp = client.get(f"/api/v1/rooms/{room_id}/pay/p1")
     assert qr_resp.status_code == 200
     qr_data = qr_resp.json()
 
@@ -260,7 +322,7 @@ def test_generate_gost_qr_and_confirm_payment(client: TestClient) -> None:
         assert img.format == "PNG"
         assert img.width > 0 and img.height > 0
 
-    confirm_resp = client.post(f"/api/rooms/{room_id}/pay/p1/confirm")
+    confirm_resp = client.post(f"/api/v1/rooms/{room_id}/pay/p1/confirm")
     assert confirm_resp.status_code == 200
     assert confirm_resp.json()["is_paid"] is True
 
@@ -275,22 +337,22 @@ def test_room_lookup_and_claim_normalize_room_id(client: TestClient) -> None:
         {"name": "Кофе", "price": 200.0, "quantity": 1},
     ]
     with patch(
-        "app.services.receipt_parser.httpx.AsyncClient.post",
+        "app.services.ocr.httpx.AsyncClient.post",
         new=_mock_httpx_post(json.dumps(llm_items, ensure_ascii=False)),
     ):
         upload_resp = client.post(
-            f"/api/rooms/{room_id}/receipt",
+            f"/api/v1/rooms/{room_id}/receipt",
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
     assert upload_resp.status_code == 200
     item_id = upload_resp.json()["items"][0]["id"]
 
-    get_resp = client.get(f"/api/rooms/{messy_room_id}")
+    get_resp = client.get(f"/api/v1/rooms/{messy_room_id}")
     assert get_resp.status_code == 200
     assert get_resp.json()["room_id"] == room_id
 
     claim_resp = client.post(
-        f"/api/rooms/{messy_room_id}/claim",
+        f"/api/v1/rooms/{messy_room_id}/claim",
         json={
             "item_id": item_id,
             "participant_id": "p1",
@@ -312,11 +374,11 @@ def test_is_paid_resets_when_participant_changes_claim(client: TestClient) -> No
         {"name": "Картофель фри", "price": 200.0, "quantity": 1},
     ]
     with patch(
-        "app.services.receipt_parser.httpx.AsyncClient.post",
+        "app.services.ocr.httpx.AsyncClient.post",
         new=_mock_httpx_post(json.dumps(llm_items, ensure_ascii=False)),
     ):
         upload_resp = client.post(
-            f"/api/rooms/{room_id}/receipt",
+            f"/api/v1/rooms/{room_id}/receipt",
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
     assert upload_resp.status_code == 200
@@ -325,23 +387,22 @@ def test_is_paid_resets_when_participant_changes_claim(client: TestClient) -> No
     fries_id = items[1]["id"]
 
     client.post(
-        f"/api/rooms/{room_id}/claim",
+        f"/api/v1/rooms/{room_id}/claim",
         json={
             "item_id": burger_id,
             "participant_id": "p1",
             "participant_name": "Олег",
         },
     )
-    confirm_resp = client.post(f"/api/rooms/{room_id}/pay/p1/confirm")
+    confirm_resp = client.post(f"/api/v1/rooms/{room_id}/pay/p1/confirm")
     assert confirm_resp.status_code == 200
     assert confirm_resp.json()["is_paid"] is True
 
-    room_after_confirm = client.get(f"/api/rooms/{room_id}").json()
+    room_after_confirm = client.get(f"/api/v1/rooms/{room_id}").json()
     assert room_after_confirm["participants"][0]["is_paid"] is True
 
-    # Участник добавляет ещё одно блюдо -> сумма долга меняется -> is_paid сбрасывается
     claim_second = client.post(
-        f"/api/rooms/{room_id}/claim",
+        f"/api/v1/rooms/{room_id}/claim",
         json={
             "item_id": fries_id,
             "participant_id": "p1",
@@ -355,7 +416,7 @@ def test_is_paid_resets_when_participant_changes_claim(client: TestClient) -> No
 
 
 def test_compress_image_resizes_large_image_to_1400px(client: TestClient) -> None:
-    """Большая картинка (2500x2500) сжимается в receipt_parser.py до <= 1400px в JPEG."""
+    """Большая картинка (2500x2500) сжимается в ocr.py до <= 1400px в JPEG."""
     large_png_bytes = _make_test_image_bytes(width=2500, height=2500, image_format="PNG")
     compressed_bytes = _compress_image(large_png_bytes)
 
@@ -364,16 +425,15 @@ def test_compress_image_resizes_large_image_to_1400px(client: TestClient) -> Non
         assert max(compressed_img.size) <= 1400
         assert compressed_img.size == (1400, 1400)
 
-    # Проверяем также через полный HTTP-эндпоинт, что в LLM уходит сжатый JPEG
     room = _create_test_room(client)
     room_id = room["room_id"]
     mock_post = _mock_httpx_post(
         json.dumps([{"name": "Салат", "price": 350.0, "quantity": 1}], ensure_ascii=False)
     )
 
-    with patch("app.services.receipt_parser.httpx.AsyncClient.post", new=mock_post):
+    with patch("app.services.ocr.httpx.AsyncClient.post", new=mock_post):
         resp = client.post(
-            f"/api/rooms/{room_id}/receipt",
+            f"/api/v1/rooms/{room_id}/receipt",
             files={"file": ("big_receipt.png", large_png_bytes, "image/png")},
         )
 
@@ -384,3 +444,20 @@ def test_compress_image_resizes_large_image_to_1400px(client: TestClient) -> Non
     sent_b64 = sent_image_url.split(",", 1)[1]
     with Image.open(io.BytesIO(base64.b64decode(sent_b64))) as sent_img:
         assert max(sent_img.size) <= 1400
+
+
+def test_guest_web_pages_and_auth_and_webhook(client: TestClient) -> None:
+    """Проверка гостевых HTML-страниц, /api/v1/auth/guest и /api/v1/webhooks/payment."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+
+    assert client.get(f"/r/{room_id}").status_code == 200
+    assert client.get("/r/NOPE99").status_code == 404
+    assert client.get(f"/r/{room_id}/pay/p1").status_code == 200
+    assert client.get(f"/r/{room_id}/success").status_code == 200
+    assert client.get("/static/css/style.css").status_code == 200
+    assert client.get("/static/js/room.js").status_code == 200
+
+    guest_resp = client.post("/api/v1/auth/guest", json={"name": "Мария"})
+    assert guest_resp.status_code == 200
+    assert guest_resp.json()["participant_id"].startswith("guest-")
