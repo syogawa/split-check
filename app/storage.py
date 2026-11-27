@@ -69,10 +69,16 @@ class InMemoryRoomStorage:
             kopecks = owed_kopecks.get(participant.id, 0)
             participant.total_owed = round(kopecks / 100, 2)
 
+    @staticmethod
+    def _normalize_room_id(room_id: str) -> str:
+        """Нормализует код комнаты (убирает пробелы и приводит к верхнему регистру)."""
+        return room_id.strip().upper()
+
     def _get_room_or_raise(self, room_id: str) -> RoomState:
-        room = self._rooms.get(room_id)
+        normalized_id = self._normalize_room_id(room_id)
+        room = self._rooms.get(normalized_id)
         if room is None:
-            raise RoomNotFoundError(f"Room '{room_id}' not found")
+            raise RoomNotFoundError(f"Room '{normalized_id}' not found")
         return room
 
     def create_room(
@@ -95,7 +101,7 @@ class InMemoryRoomStorage:
 
     def get_room(self, room_id: str) -> RoomState | None:
         """Возвращает состояние комнаты по `room_id` или `None`, если не найдена."""
-        room = self._rooms.get(room_id)
+        room = self._rooms.get(self._normalize_room_id(room_id))
         if room is None:
             return None
         self._recalculate_shares(room)
@@ -111,6 +117,8 @@ class InMemoryRoomStorage:
             start=Decimal("0"),
         )
         room.total_amount = round(self._to_kopecks(total_rub) / 100, 2)
+        for participant in room.participants:
+            participant.is_paid = False
         self._recalculate_shares(room)
         return room
 
@@ -127,7 +135,7 @@ class InMemoryRoomStorage:
         target_item = next((item for item in room.items if item.id == item_id), None)
         if target_item is None:
             raise ItemNotFoundError(
-                f"Receipt item '{item_id}' not found in room '{room_id}'"
+                f"Receipt item '{item_id}' not found in room '{room.room_id}'"
             )
 
         participant = next(
@@ -145,12 +153,17 @@ class InMemoryRoomStorage:
         elif participant_name:
             participant.name = participant_name
 
+        previous_owed = {p.id: p.total_owed for p in room.participants}
+
         if participant_id in target_item.claimed_by:
             target_item.claimed_by.remove(participant_id)
         else:
             target_item.claimed_by.append(participant_id)
 
         self._recalculate_shares(room)
+        for p in room.participants:
+            if p.total_owed != previous_owed.get(p.id, 0.0):
+                p.is_paid = False
         return room
 
     def mark_paid(self, room_id: str, participant_id: str) -> RoomState:

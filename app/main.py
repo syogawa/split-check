@@ -93,7 +93,7 @@ async def upload_receipt(
         return storage.save_items(room_id=room_id, items=items)
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
     except RoomNotFoundError as exc:
@@ -173,6 +173,7 @@ async def get_payment_qr(room_id: str, participant_id: str) -> PaymentQRResponse
     gost_payload = build_gost_payment_string(
         payment_details=room.payment_details,
         amount_rub=participant.total_owed,
+        purpose=f"Возврат долга от {participant.name} (FairSplit)",
     )
     qr_code_base64 = generate_qr_base64(gost_payload)
 

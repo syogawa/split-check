@@ -1,12 +1,14 @@
 """Receipt image parsing service via external Vision LLM API."""
 
 import base64
+import io
 import json
 import re
 import uuid
 from typing import Any
 
 import httpx
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
 
 from app.config import settings
@@ -95,6 +97,22 @@ def _build_receipt_items(raw_items: list[Any]) -> list[ReceiptItem]:
     return items
 
 
+def _compress_image(image_bytes: bytes) -> bytes:
+    """Нормализует ориентацию, уменьшает до 1400px по длинной стороне и сжимает в JPEG."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as opened_image:
+            img = ImageOps.exif_transpose(opened_image)
+            if max(img.size) > 1400:
+                img.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            output = io.BytesIO()
+            img.save(output, format="JPEG", quality=85, optimize=True)
+            return output.getvalue()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("Не удалось прочитать изображение") from exc
+
+
 async def parse_receipt_image(
     image_bytes: bytes,
     mime_type: str,
@@ -126,8 +144,9 @@ async def parse_receipt_image(
     if not settings.llm_base_url:
         raise ValueError("Не задан базовый URL для Vision LLM (LLM_BASE_URL)")
 
-    b64_image = base64.b64encode(image_bytes).decode("utf-8")
-    image_url = f"data:{normalized_mime};base64,{b64_image}"
+    compressed_bytes = _compress_image(image_bytes)
+    b64_image = base64.b64encode(compressed_bytes).decode("utf-8")
+    image_url = f"data:image/jpeg;base64,{b64_image}"
 
     endpoint = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
     headers = {

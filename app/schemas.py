@@ -47,7 +47,7 @@ class ReceiptItem(BaseModel):
 
     id: str = Field(..., description="Уникальный идентификатор позиции")
     name: str = Field(..., min_length=1, description="Название блюда или товара")
-    price: float = Field(..., ge=0, description="Итоговая стоимость позиции в рублях")
+    price: float = Field(..., ge=0, description="Цена за единицу в рублях")
     quantity: float = Field(default=1.0, gt=0, description="Количество единиц позиции")
     claimed_by: list[str] = Field(
         default_factory=list,
