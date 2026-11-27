@@ -11,7 +11,14 @@ from app.schemas import (
     PaymentQRResponse,
     RoomState,
 )
-from app.storage import InMemoryRoomStorage
+from app.services.qr_generator import build_gost_payment_string, generate_qr_base64
+from app.services.receipt_parser import parse_receipt_image
+from app.storage import (
+    InMemoryRoomStorage,
+    ItemNotFoundError,
+    ParticipantNotFoundError,
+    RoomNotFoundError,
+)
 
 app = FastAPI(
     title="FairSplit API",
@@ -44,16 +51,10 @@ async def health_check() -> HealthResponse:
     tags=["Rooms"],
 )
 async def create_room(payload: CreateRoomRequest) -> RoomState:
-    """Создаёт новую комнату для разделения чека.
-
-    TODO:
-        1. Вызвать `storage.create_room(owner_name=payload.owner_name,
-           payment_details=payload.payment_details)`.
-        2. Вернуть созданный `RoomState`.
-    """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="TODO: Implement POST /api/rooms",
+    """Создаёт новую комнату для разделения чека."""
+    return storage.create_room(
+        owner_name=payload.owner_name,
+        payment_details=payload.payment_details,
     )
 
 
@@ -66,23 +67,40 @@ async def upload_receipt(
     room_id: str,
     file: UploadFile = File(...),
 ) -> RoomState:
-    """Загружает фото чека, распознаёт позиции через Vision API и сохраняет их в комнату.
+    """Загружает фото чека, распознаёт позиции через Vision API и сохраняет их в комнату."""
+    if storage.get_room(room_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Room '{room_id}' not found",
+        )
 
-    TODO:
-        1. Проверить существование комнаты через `storage.get_room(room_id)`;
-           если не найдена — вернуть 404 (`HTTPException(status_code=404, ...)`).
-        2. Прочитать байты файла: `image_bytes = await file.read()`.
-        3. Определить `mime_type = file.content_type or "image/jpeg"` и провалидировать,
-           что это изображение (`image/*`) и файл не пустой (иначе 400).
-        4. Вызвать `items = await parse_receipt_image(image_bytes=image_bytes, mime_type=mime_type)`
-           из `app.services.receipt_parser`.
-        5. Сохранить позиции в комнату: `updated_room = storage.save_items(room_id, items)`.
-        6. Вернуть `updated_room`.
-    """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="TODO: Implement POST /api/rooms/{room_id}/receipt",
-    )
+    mime_type = file.content_type or ""
+    if not mime_type.startswith("image/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file must be an image (image/*)",
+        )
+
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty",
+        )
+
+    try:
+        items = await parse_receipt_image(image_bytes=image_bytes, mime_type=mime_type)
+        return storage.save_items(room_id=room_id, items=items)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except RoomNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
 
 
 @app.get(
@@ -91,18 +109,14 @@ async def upload_receipt(
     tags=["Rooms"],
 )
 async def get_room(room_id: str) -> RoomState:
-    """Возвращает актуальное состояние комнаты с пересчитанными долями участников.
-
-    TODO:
-        1. Вызвать `room = storage.get_room(room_id)`.
-        2. Если `room is None` — вернуть 404.
-        3. Убедиться, что доли `total_owed` для всех участников актуальны.
-        4. Вернуть `room`.
-    """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="TODO: Implement GET /api/rooms/{room_id}",
-    )
+    """Возвращает актуальное состояние комнаты с пересчитанными долями участников."""
+    room = storage.get_room(room_id)
+    if room is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Room '{room_id}' not found",
+        )
+    return room
 
 
 @app.post(
@@ -111,18 +125,19 @@ async def get_room(room_id: str) -> RoomState:
     tags=["Rooms"],
 )
 async def claim_item(room_id: str, payload: ClaimItemRequest) -> RoomState:
-    """Отмечает или снимает отметку участника с конкретной позиции чека.
-
-    TODO:
-        1. Вызвать `storage.toggle_claim(room_id=room_id, item_id=payload.item_id,
-           participant_id=payload.participant_id, participant_name=payload.participant_name)`.
-        2. Обработать ошибки отсутствия комнаты (404) или позиции чека (404/400).
-        3. Вернуть обновлённый `RoomState` с пересчитанными долями.
-    """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="TODO: Implement POST /api/rooms/{room_id}/claim",
-    )
+    """Отмечает или снимает отметку участника с конкретной позиции чека."""
+    try:
+        return storage.toggle_claim(
+            room_id=room_id,
+            item_id=payload.item_id,
+            participant_id=payload.participant_id,
+            participant_name=payload.participant_name,
+        )
+    except (RoomNotFoundError, ItemNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
 
 
 @app.get(
@@ -131,22 +146,44 @@ async def claim_item(room_id: str, payload: ClaimItemRequest) -> RoomState:
     tags=["Payments"],
 )
 async def get_payment_qr(room_id: str, participant_id: str) -> PaymentQRResponse:
-    """Рассчитывает итоговую сумму долга участника и генерирует ГОСТ QR-код на оплату.
+    """Рассчитывает итоговую сумму долга участника и генерирует ГОСТ QR-код на оплату."""
+    room = storage.get_room(room_id)
+    if room is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Room '{room_id}' not found",
+        )
 
-    TODO:
-        1. Получить комнату `room = storage.get_room(room_id)` (если нет — 404).
-        2. Найти участника `participant` по `participant_id` в `room.participants`
-           (если нет — 404).
-        3. Проверить, что `participant.total_owed > 0` (если 0 — вернуть 400 с понятным сообщением).
-        4. Сформировать платёжную строку ГОСТ Р 56042-2014:
-           `gost_payload = build_gost_payment_string(room.payment_details, participant.total_owed)`.
-        5. Сгенерировать PNG QR-код в base64:
-           `qr_code_base64 = generate_qr_base64(gost_payload)`.
-        6. Вернуть `PaymentQRResponse(...)`.
-    """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="TODO: Implement GET /api/rooms/{room_id}/pay/{participant_id}",
+    participant = next(
+        (p for p in room.participants if p.id == participant_id),
+        None,
+    )
+    if participant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Participant '{participant_id}' not found in room '{room_id}'",
+        )
+
+    if participant.total_owed <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Participant has nothing to pay (total_owed is 0)",
+        )
+
+    gost_payload = build_gost_payment_string(
+        payment_details=room.payment_details,
+        amount_rub=participant.total_owed,
+    )
+    qr_code_base64 = generate_qr_base64(gost_payload)
+
+    return PaymentQRResponse(
+        room_id=room.room_id,
+        participant_id=participant.id,
+        participant_name=participant.name,
+        amount=participant.total_owed,
+        gost_payload=gost_payload,
+        qr_code_base64=qr_code_base64,
+        is_paid=participant.is_paid,
     )
 
 
@@ -159,15 +196,18 @@ async def confirm_payment(
     room_id: str,
     participant_id: str,
 ) -> ConfirmPaymentResponse:
-    """Подтверждает оплату доли участником.
+    """Подтверждает оплату доли участником."""
+    try:
+        storage.mark_paid(room_id=room_id, participant_id=participant_id)
+    except (RoomNotFoundError, ParticipantNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
 
-    TODO:
-        1. Вызвать `room = storage.mark_paid(room_id=room_id, participant_id=participant_id)`.
-        2. Обработать ошибки отсутствия комнаты или участника (404).
-        3. Вернуть `ConfirmPaymentResponse(room_id=room_id, participant_id=participant_id,
-           is_paid=True, message="Оплата подтверждена")`.
-    """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="TODO: Implement POST /api/rooms/{room_id}/pay/{participant_id}/confirm",
+    return ConfirmPaymentResponse(
+        room_id=room_id,
+        participant_id=participant_id,
+        is_paid=True,
+        message="Оплата подтверждена",
     )

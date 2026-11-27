@@ -1,13 +1,105 @@
 """Receipt image parsing service via external Vision LLM API."""
 
+import base64
+import json
+import re
+import uuid
+from typing import Any
+
+import httpx
+from pydantic import ValidationError
+
+from app.config import settings
 from app.schemas import ReceiptItem
+
+SYSTEM_PROMPT = (
+    "Ты — точный парсер кассовых и ресторанных чеков. "
+    "Извлеки из изображения все товарные позиции / блюда и верни строго JSON-массив "
+    "объектов с полями: "
+    '"name" (str — название товара или блюда), '
+    '"price" (float — цена за единицу в рублях с учётом скидок по позиции), '
+    '"quantity" (int или float — количество, по умолчанию 1). '
+    "Игнорируй шапку магазина, адрес, ИНН, ФН, ФД, дату, время, кассира, "
+    "строки 'ИТОГО', 'ВСЕГО', 'НДС', 'СДАЧА', 'ОПЛАТА' и любую служебную информацию. "
+    "Верни ТОЛЬКО валидный JSON-массив без пояснений и без markdown-обёрток. "
+    "Если изображение нечитаемое или не является кассовым чеком, верни пустой массив []."
+)
+
+_CODE_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_markdown_fences(raw_text: str) -> str:
+    """Удаляет markdown-обёртки вида ```json ... ``` вокруг ответа модели."""
+    stripped = raw_text.strip()
+    match = _CODE_FENCE_RE.match(stripped)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def _extract_raw_items(parsed: Any) -> list[dict[str, Any]]:
+    """Извлекает список словарей позиций из распарсенного JSON-ответа."""
+    if isinstance(parsed, dict):
+        if "error" in parsed and parsed["error"]:
+            raise ValueError(f"Ошибка распознавания чека: {parsed['error']}")
+        if "items" in parsed and isinstance(parsed["items"], list):
+            parsed = parsed["items"]
+        else:
+            raise ValueError(
+                "Некорректный формат ответа Vision API: ожидался JSON-массив позиций"
+            )
+
+    if not isinstance(parsed, list):
+        raise ValueError(
+            "Некорректный формат ответа Vision API: ожидался JSON-массив позиций"
+        )
+
+    if not parsed:
+        raise ValueError(
+            "Не удалось извлечь позиции: фото нечитаемое, чек пуст или изображение не является чеком"
+        )
+
+    return parsed
+
+
+def _build_receipt_items(raw_items: list[Any]) -> list[ReceiptItem]:
+    """Преобразует и валидирует сырые словари позиций в список ReceiptItem."""
+    items: list[ReceiptItem] = []
+    for index, entry in enumerate(raw_items):
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"Некорректный элемент #{index + 1} в ответе Vision API: ожидался объект"
+            )
+
+        raw_quantity = entry.get("quantity")
+        quantity = 1.0 if raw_quantity is None else raw_quantity
+
+        try:
+            item = ReceiptItem(
+                id=str(uuid.uuid4()),
+                name=str(entry["name"]).strip() if entry.get("name") is not None else "",
+                price=entry["price"],
+                quantity=quantity,
+                claimed_by=[],
+            )
+        except (KeyError, TypeError, ValueError, ValidationError) as exc:
+            raise ValueError(
+                f"Некорректные данные позиции #{index + 1} в ответе Vision API: {exc}"
+            ) from exc
+
+        items.append(item)
+
+    return items
 
 
 async def parse_receipt_image(
     image_bytes: bytes,
     mime_type: str,
 ) -> list[ReceiptItem]:
-    """Распознаёт позиции чека с фотографии через внешнее Vision-API.
+    """Распознаёт позиции чека с фотографии через OpenAI-совместимое Vision API.
 
     Args:
         image_bytes: Сырые байты загруженного изображения чека.
@@ -16,48 +108,80 @@ async def parse_receipt_image(
     Returns:
         Список валидированных позиций чека ``list[ReceiptItem]``.
 
-    TODO (пошаговый план реализации):
-        1. Валидация входных данных:
-           - Проверить, что `image_bytes` не пустой и `mime_type` относится к
-             поддерживаемым форматам (`image/jpeg`, `image/png`, `image/webp`).
-           - (Опционально) С помощью `PIL.Image` (`Pillow`) проверить корректность
-             изображения и при необходимости уменьшить разрешение / сжать в JPEG,
-             чтобы снизить размер payload и ускорить ответ Vision API.
-
-        2. Кодирование изображения в base64:
-           - Импортировать `base64` из стандартной библиотеки.
-           - Закодировать байты: `b64_image = base64.b64encode(image_bytes).decode("utf-8")`.
-           - Сформировать Data URL: `image_url = f"data:{mime_type};base64,{b64_image}"`.
-
-        3. Подготовка системного промпта и тела запроса для Vision API:
-           - Использовать настройки из `app.config.settings` (`llm_api_key`,
-             `llm_base_url`, `llm_model`).
-           - Рекомендуемый system prompt:
-             "Ты — точный парсер кассовых и ресторанных чеков. Извлеки из изображения
-             только товарные позиции / блюда и верни строго JSON-объект формата:
-             {\"items\": [{\"name\": str, \"price\": float, \"quantity\": float}]}.
-             Поле price должно содержать итоговую стоимость позиции в рублях (с учётом
-             количества и скидок по строке). Игнорируй заголовки, адрес, ИНН, дату,
-             строки 'ИТОГО', 'НДС', 'СДАЧА', 'ОПЛАТА' и служебную информацию.
-             Никакого текста или markdown вокруг JSON."
-           - Сформировать messages в OpenAI-совместимом формате:
-             `role: "system"` + `role: "user"` с `content`:
-             `[{"type": "text", "text": "Распознай позиции в этом чеке."},
-               {"type": "image_url", "image_url": {"url": image_url}}]`.
-           - Если провайдер поддерживает, передать `"response_format": {"type": "json_object"}`.
-
-        4. Асинхронный HTTP-запрос через `httpx`:
-           - Использовать `async with httpx.AsyncClient(timeout=60.0) as client:`.
-           - Отправить `POST {settings.llm_base_url.rstrip('/')}/chat/completions`
-             с заголовком `Authorization: Bearer {settings.llm_api_key}`.
-           - Вызвать `response.raise_for_status()` и обработать сетевые/API ошибки.
-
-        5. Парсинг и валидация JSON-ответа:
-           - Извлечь текст ответа из `data["choices"][0]["message"]["content"]`.
-           - На случай обёрток ```json ... ``` очистить markdown code fences перед `json.loads(...)`.
-           - Проверить структуру словаря (`raw.get("items", [])`).
-           - Для каждого элемента сгенерировать уникальный `id` (например, `str(uuid.uuid4())`)
-             и провалидировать через `ReceiptItem(id=..., name=..., price=..., quantity=..., claimed_by=[])`.
-           - Вернуть `list[ReceiptItem]`.
+    Raises:
+        ValueError: Если входные данные некорректны, фото нечитаемое / не является чеком,
+            не заданы настройки LLM или внешний API вернул ошибку.
     """
-    raise NotImplementedError("TODO: Implement parse_receipt_image")
+    if not image_bytes:
+        raise ValueError("Файл изображения пустой")
+
+    normalized_mime = (mime_type or "").strip().lower()
+    if not normalized_mime.startswith("image/"):
+        raise ValueError(
+            f"Неподдерживаемый тип файла '{mime_type}': ожидается изображение (image/*)"
+        )
+
+    if not settings.llm_api_key:
+        raise ValueError("Не задан API-ключ для Vision LLM (LLM_API_KEY)")
+    if not settings.llm_base_url:
+        raise ValueError("Не задан базовый URL для Vision LLM (LLM_BASE_URL)")
+
+    b64_image = base64.b64encode(image_bytes).decode("utf-8")
+    image_url = f"data:{normalized_mime};base64,{b64_image}"
+
+    endpoint = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {settings.llm_api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": settings.llm_model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Распознай все товарные позиции на этом чеке."},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            },
+        ],
+        "temperature": 0.0,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(endpoint, headers=headers, json=payload)
+            response.raise_for_status()
+    except httpx.TimeoutException as exc:
+        raise ValueError(
+            "Превышено время ожидания ответа от Vision API (30 секунд)"
+        ) from exc
+    except httpx.HTTPStatusError as exc:
+        raise ValueError(
+            f"Vision API вернул ошибку HTTP {exc.response.status_code}: {exc.response.text}"
+        ) from exc
+    except httpx.RequestError as exc:
+        raise ValueError(f"Ошибка сети при обращении к Vision API: {exc}") from exc
+
+    try:
+        data = response.json()
+        content = data["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise ValueError(
+            "Некорректная структура ответа от Vision API"
+        ) from exc
+
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Vision API вернул пустой ответ")
+
+    cleaned_content = _strip_markdown_fences(content)
+    try:
+        parsed_json = json.loads(cleaned_content)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "Не удалось распарсить ответ Vision API как JSON: возможно, фото нечитаемое или это не чек"
+        ) from exc
+
+    raw_items = _extract_raw_items(parsed_json)
+    return _build_receipt_items(raw_items)

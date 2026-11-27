@@ -1,6 +1,22 @@
 """GOST R 56042-2014 payment string builder and QR code generator."""
 
+import base64
+import io
+import math
+
+import qrcode
+import qrcode.constants
+
 from app.schemas import PaymentDetails
+
+DEFAULT_RECIPIENT_NAME = "Получатель"
+DEFAULT_BANK_NAME = "Банк получателя"
+DEFAULT_PURPOSE = "Возврат долга по чеку (FairSplit)"
+
+
+def _sanitize_gost_value(value: str) -> str:
+    """Очищает значение поля от разделителя `|` и переносов строк."""
+    return value.replace("|", " ").replace("\r", " ").replace("\n", " ").strip()
 
 
 def build_gost_payment_string(
@@ -16,66 +32,80 @@ def build_gost_payment_string(
     Где:
         - ``ST00012`` — префикс формата (ST0001 + кодировка ``2`` = UTF-8).
         - ``Name`` — ФИО / наименование получателя (``payment_details.recipient_name``).
-        - ``PersonalAcc`` — 20-значный расчётный/лицевой счёт получателя.
+        - ``PersonalAcc`` — расчётный / лицевой счёт получателя.
         - ``BankName`` — наименование банка получателя.
-        - ``BIC`` — 9-значный БИК банка.
-        - ``CorrespAcc`` — 20-значный корреспондентский счёт банка.
-        - ``Sum`` — сумма платежа **в копейках** (целое число: ``int(round(amount_rub * 100))``).
-        - ``Purpose`` — назначение платежа (опционально, например ``"Оплата части чека (FairSplit)"``).
+        - ``BIC`` — БИК банка получателя.
+        - ``CorrespAcc`` — корреспондентский счёт банка.
+        - ``Sum`` — сумма платежа в копейках (целое число: ``int(round(amount_rub * 100))``).
+        - ``Purpose`` — назначение платежа.
 
     Args:
         payment_details: Платёжные реквизиты получателя.
-        amount_rub: Сумма перевода в рублях.
-        purpose: Назначение платежа (если не задано, берётся из ``payment_details.purpose``).
+        amount_rub: Сумма перевода в рублях (неотрицательное число).
+        purpose: Назначение платежа (если не задано, берётся из ``payment_details.purpose``
+            или используется значение по умолчанию).
 
     Returns:
         Готовая строка для кодирования в QR-код по ГОСТ Р 56042-2014.
 
-    TODO:
-        1. Проверить, что `amount_rub > 0` (или корректно обработать нулевую сумму).
-        2. Перевести `amount_rub` в копейки: `sum_kopecks = int(round(amount_rub * 100))`.
-        3. Очистить/экранировать символ разделителя `|` в строковых полях
-           (например, заменять `|` на пробел, чтобы не ломать парсер банковского приложения).
-        4. Собрать список обязательных пар `ключ=значение`:
-           `["ST00012", f"Name={...}", f"PersonalAcc={...}", f"BankName={...}",
-             f"BIC={...}", f"CorrespAcc={...}", f"Sum={sum_kopecks}"]`.
-        5. Если задан `purpose` (или `payment_details.purpose`), добавить `f"Purpose={...}"`.
-        6. Объединить через `"|".join(parts)` и вернуть итоговую строку.
+    Raises:
+        ValueError: Если сумма отрицательная или не является конечным числом.
     """
-    raise NotImplementedError("TODO: Implement build_gost_payment_string")
+    if math.isnan(amount_rub) or math.isinf(amount_rub) or amount_rub < 0:
+        raise ValueError("Сумма платежа должна быть неотрицательным конечным числом")
+
+    sum_kopecks = int(round(amount_rub * 100))
+
+    name = _sanitize_gost_value(payment_details.recipient_name) or DEFAULT_RECIPIENT_NAME
+    personal_acc = _sanitize_gost_value(payment_details.personal_acc)
+    bank_name = _sanitize_gost_value(payment_details.bank_name) or DEFAULT_BANK_NAME
+    bic = _sanitize_gost_value(payment_details.bic)
+    corresp_acc = _sanitize_gost_value(payment_details.corresp_acc)
+
+    raw_purpose = purpose if purpose is not None else payment_details.purpose
+    resolved_purpose = _sanitize_gost_value(raw_purpose or "") or DEFAULT_PURPOSE
+
+    parts = [
+        "ST00012",
+        f"Name={name}",
+        f"PersonalAcc={personal_acc}",
+        f"BankName={bank_name}",
+        f"BIC={bic}",
+        f"CorrespAcc={corresp_acc}",
+        f"Sum={sum_kopecks}",
+        f"Purpose={resolved_purpose}",
+    ]
+    return "|".join(parts)
 
 
 def generate_qr_base64(payload: str) -> str:
-    """Генерирует PNG-изображение QR-кода из строки и возвращает его в формате base64.
+    """Генерирует PNG-изображение QR-кода из строки и возвращает чистую base64-строку.
+
+    Возвращаемая строка НЕ содержит префикс ``data:image/png;base64,`` — только
+    содержимое PNG в кодировке UTF-8 base64.
 
     Args:
         payload: Текстовая нагрузка (например, строка ГОСТ Р 56042-2014).
 
     Returns:
-        Base64-строка PNG-изображения (без префикса или с ``data:image/png;base64,`` —
-        согласовать формат с фронтендом LeCodes).
+        Чистая base64-строка PNG-изображения (без префикса ``data:image/png;base64,``).
 
-    TODO:
-        1. Импортировать `io`, `base64`, `qrcode` (и при необходимости `qrcode.constants`).
-        2. Создать объект QR-кода:
-           ```python
-           qr = qrcode.QRCode(
-               version=None,
-               error_correction=qrcode.constants.ERROR_CORRECT_M,
-               box_size=10,
-               border=4,
-           )
-           qr.add_data(payload)
-           qr.make(fit=True)
-           ```
-        3. Сгенерировать изображение через Pillow:
-           `img = qr.make_image(fill_color="black", back_color="white")`.
-        4. Сохранить изображение в буфер памяти:
-           ```python
-           buffer = io.BytesIO()
-           img.save(buffer, format="PNG")
-           encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
-           ```
-        5. Вернуть `encoded` (или `f"data:image/png;base64,{encoded}"`).
+    Raises:
+        ValueError: Если передана пустая строка.
     """
-    raise NotImplementedError("TODO: Implement generate_qr_base64")
+    if not payload or not payload.strip():
+        raise ValueError("Платёжная строка для генерации QR-кода не может быть пустой")
+
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(payload)
+    qr.make(fit=True)
+
+    img = qr.make_image(fill_color="black", back_color="white")
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode("utf-8")
