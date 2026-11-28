@@ -38,6 +38,7 @@ export interface RoomStateDto {
 export interface CreateRoomResponse {
   room_id: string;
   owner_participant_id: string;
+  owner_token: string;
   share_url: string;
 }
 
@@ -151,13 +152,23 @@ export const splitBillApi = {
   getRoom: (roomId: string) =>
     request<RoomStateDto>(`/rooms/${encodeURIComponent(roomId)}`),
 
-  uploadReceipt: async (roomId: string, file: ReceiptFile) => {
+  uploadReceipt: async (
+    roomId: string,
+    ownerToken: string,
+    file: ReceiptFile
+  ) => {
     const formData = new FormData();
     formData.append("file", file as unknown as Blob);
 
     const response = await fetch(
       `${API_V1_BASE_URL}/rooms/${encodeURIComponent(roomId)}/receipt`,
-      { method: "POST", body: formData }
+      {
+        method: "POST",
+        headers: {
+          "X-Owner-Token": ownerToken,
+        },
+        body: formData,
+      }
     );
     if (!response.ok) {
       throw parseApiError(await response.text(), response.status);
@@ -167,13 +178,15 @@ export const splitBillApi = {
 
   updateItems: (
     roomId: string,
-    ownerParticipantId: string,
+    ownerToken: string,
     items: ReceiptItemDto[]
   ) =>
     request<RoomStateDto>(`/rooms/${encodeURIComponent(roomId)}/items`, {
       method: "PUT",
+      headers: {
+        "X-Owner-Token": ownerToken,
+      },
       body: JSON.stringify({
-        owner_participant_id: ownerParticipantId,
         items,
       }),
     }),

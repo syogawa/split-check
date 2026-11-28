@@ -8,6 +8,7 @@ const SESSION_KEY = "fairsplit.organizer.session";
 export interface OrganizerSession {
   roomId: string;
   ownerParticipantId: string;
+  ownerToken: string;
   shareUrl: string;
 }
 
@@ -34,7 +35,12 @@ export async function loadSession(): Promise<OrganizerSession | null> {
       return null;
     }
     const parsed = JSON.parse(raw) as OrganizerSession;
-    if (!parsed.roomId || !parsed.ownerParticipantId || !parsed.shareUrl) {
+    if (
+      !parsed.roomId ||
+      !parsed.ownerParticipantId ||
+      !parsed.ownerToken ||
+      !parsed.shareUrl
+    ) {
       return null;
     }
     return parsed;
@@ -76,5 +82,5 @@ export function useOrganizerRoom(roomId: string) {
     void refresh();
   }, [refresh]);
 
-  return { room, loading, error, refresh };
+  return { room, setRoom, loading, error, refresh };
 }

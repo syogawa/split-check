@@ -1,6 +1,8 @@
 """Room management and item claiming endpoints."""
 
-from fastapi import APIRouter, HTTPException, status
+from typing import Annotated
+
+from fastapi import APIRouter, Header, HTTPException, status
 
 from app.config import settings
 from app.schemas import (
@@ -25,7 +27,7 @@ router = APIRouter(prefix="/rooms", tags=["Rooms"])
     response_model=CreateRoomResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_room(payload: CreateRoomRequest) -> CreateRoomResponse:
+def create_room(payload: CreateRoomRequest) -> CreateRoomResponse:
     """Создаёт комнату, участника-организатора и публичную ссылку на неё."""
     room = storage.create_room(
         owner_name=payload.owner_name,
@@ -33,15 +35,18 @@ async def create_room(payload: CreateRoomRequest) -> CreateRoomResponse:
         payment_url=payload.payment_url,
     )
     owner_participant_id = room.participants[0].id
+    owner_token = storage.get_owner_token(room.room_id)
+    assert owner_token is not None
     return CreateRoomResponse(
         room_id=room.room_id,
         owner_participant_id=owner_participant_id,
+        owner_token=owner_token,
         share_url=f"{settings.public_base_url.rstrip('/')}/r/{room.room_id}",
     )
 
 
 @router.get("/{room_id}", response_model=RoomState)
-async def get_room(room_id: str) -> RoomState:
+def get_room(room_id: str) -> RoomState:
     """Возвращает актуальное состояние комнаты с пересчитанными долями участников."""
     room = storage.get_room(room_id)
     if room is None:
@@ -53,12 +58,16 @@ async def get_room(room_id: str) -> RoomState:
 
 
 @router.put("/{room_id}/items", response_model=RoomState)
-async def update_items(room_id: str, payload: UpdateItemsRequest) -> RoomState:
+def update_items(
+    room_id: str,
+    payload: UpdateItemsRequest,
+    x_owner_token: Annotated[str | None, Header(alias="X-Owner-Token")] = None,
+) -> RoomState:
     """Заменяет позиции чека: доступно только организатору комнаты."""
     try:
         return storage.replace_items(
             room_id=room_id,
-            owner_participant_id=payload.owner_participant_id,
+            owner_token=x_owner_token,
             items=payload.items,
         )
     except RoomNotFoundError as exc:
@@ -74,7 +83,7 @@ async def update_items(room_id: str, payload: UpdateItemsRequest) -> RoomState:
 
 
 @router.post("/{room_id}/claim", response_model=RoomState)
-async def claim_item(room_id: str, payload: ClaimItemRequest) -> RoomState:
+def claim_item(room_id: str, payload: ClaimItemRequest) -> RoomState:
     """Отмечает или снимает отметку участника с конкретной позиции чека."""
     try:
         return storage.toggle_claim(

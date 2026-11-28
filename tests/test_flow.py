@@ -17,13 +17,13 @@ from PIL import Image
 
 @pytest.fixture(autouse=True)
 def _reset_storage_and_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Очищает in-memory хранилище и настраивает тестовые параметры LLM перед каждым тестом."""
-    storage._rooms.clear()
+    """Настраивает тестовые параметры и очищает локальное хранилище перед каждым тестом."""
     monkeypatch.setattr(settings, "llm_api_key", "test-api-key")
     monkeypatch.setattr(settings, "llm_base_url", "https://api.example.com/v1")
     monkeypatch.setattr(settings, "llm_model", "google/gemini-2.5-flash")
     monkeypatch.setattr(settings, "storage_backend", "local")
     monkeypatch.setattr(settings, "public_base_url", "https://fairsplit.example")
+    storage.clear()
 
 
 @pytest.fixture()
@@ -84,17 +84,25 @@ def _mock_httpx_post(llm_content: str) -> AsyncMock:
 
 
 def test_create_room_returns_owner_and_share_url(client: TestClient) -> None:
-    """Создание комнаты возвращает organizer ID и публичную ссылку, а не полный RoomState."""
+    """Создание комнаты возвращает organizer ID, секретный токен и публичную ссылку."""
     created = _create_test_room(client)
 
-    assert set(created) == {"room_id", "owner_participant_id", "share_url"}
+    assert set(created) == {
+        "room_id",
+        "owner_participant_id",
+        "owner_token",
+        "share_url",
+    }
     assert len(created["room_id"]) == 6
     assert created["owner_participant_id"].startswith("owner-")
+    assert len(created["owner_token"]) >= 32
     assert created["share_url"] == f"https://fairsplit.example/r/{created['room_id']}"
 
     get_resp = client.get(f"/api/v1/rooms/{created['room_id']}")
     assert get_resp.status_code == 200
     room = get_resp.json()
+    assert "owner_token" not in room
+    assert created["owner_token"] not in get_resp.text
     assert room["owner_name"] == "Алексей"
     assert room["payment_details"] == SAMPLE_PAYMENT_DETAILS
     assert room["items"] == []
@@ -125,6 +133,7 @@ def test_upload_receipt_parses_llm_response(client: TestClient) -> None:
     ):
         response = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
 
@@ -171,6 +180,7 @@ def test_upload_receipt_retries_on_429(client: TestClient) -> None:
     ):
         response = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
 
@@ -192,6 +202,7 @@ def test_upload_receipt_ocr_success_returns_only_real_items(client: TestClient) 
     ):
         response = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
 
@@ -215,6 +226,7 @@ def test_upload_receipt_ocr_timeout_returns_structured_error(
     ):
         response = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
 
@@ -241,6 +253,7 @@ def test_manual_items_after_ocr_failure(client: TestClient) -> None:
     ):
         failed = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
     assert failed.status_code == 503
@@ -248,6 +261,7 @@ def test_manual_items_after_ocr_failure(client: TestClient) -> None:
 
     put_items = client.put(
         f"/api/v1/rooms/{room_id}/items",
+        headers={"X-Owner-Token": room["owner_token"]},
         json={
             "owner_participant_id": room["owner_participant_id"],
             "items": [
@@ -289,6 +303,7 @@ def test_upload_receipt_handles_invalid_llm_json(client: TestClient) -> None:
     ):
         response = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={
                 "file": (
                     "receipt.png",
@@ -321,6 +336,7 @@ def test_split_item_among_three_participants_preserves_kopecks(
     ):
         upload_resp = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
     assert upload_resp.status_code == 200
@@ -370,6 +386,7 @@ def test_generate_gost_qr_payment_data(client: TestClient) -> None:
     ):
         upload_resp = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
     assert upload_resp.status_code == 200
@@ -432,6 +449,7 @@ def test_room_lookup_and_claim_normalize_room_id(client: TestClient) -> None:
     ):
         upload_resp = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
     assert upload_resp.status_code == 200
@@ -469,6 +487,7 @@ def test_is_paid_resets_when_participant_changes_claim(client: TestClient) -> No
     ):
         upload_resp = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
     assert upload_resp.status_code == 200
@@ -529,6 +548,7 @@ def test_compress_image_resizes_large_image_to_1400px(client: TestClient) -> Non
     with patch("app.services.ocr.httpx.AsyncClient.post", new=mock_post):
         resp = client.post(
             f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
             files={"file": ("big_receipt.png", large_png_bytes, "image/png")},
         )
 
@@ -620,6 +640,7 @@ def test_owner_edits_items_recalculates_totals_and_drops_bad_claims(
     ]
     resp = client.put(
         f"/api/v1/rooms/{room_id}/items",
+        headers={"X-Owner-Token": room["owner_token"]},
         json={"owner_participant_id": owner_id, "items": items},
     )
     assert resp.status_code == 200
@@ -641,14 +662,22 @@ def test_owner_edits_items_recalculates_totals_and_drops_bad_claims(
     )
     assert guest_after_claim["total_owed"] == 650.0
 
-    forbidden = client.put(
+    forbidden_no_header = client.put(
         f"/api/v1/rooms/{room_id}/items",
-        json={"owner_participant_id": guest_id, "items": items},
+        json={"owner_participant_id": owner_id, "items": items},
     )
-    assert forbidden.status_code == 403
+    assert forbidden_no_header.status_code == 403
+
+    forbidden_wrong_token = client.put(
+        f"/api/v1/rooms/{room_id}/items",
+        headers={"X-Owner-Token": "wrong-token"},
+        json={"owner_participant_id": owner_id, "items": items},
+    )
+    assert forbidden_wrong_token.status_code == 403
 
     missing_room = client.put(
         "/api/v1/rooms/NOPE99/items",
+        headers={"X-Owner-Token": room["owner_token"]},
         json={"owner_participant_id": owner_id, "items": items},
     )
     assert missing_room.status_code == 404
@@ -665,6 +694,7 @@ def test_payment_url_is_returned_when_configured(client: TestClient) -> None:
 
     resp = client.put(
         f"/api/v1/rooms/{room_id}/items",
+        headers={"X-Owner-Token": room["owner_token"]},
         json={
             "owner_participant_id": owner_id,
             "items": [
@@ -694,6 +724,7 @@ def _give_owner_debt(client: TestClient, room: dict, amount: float) -> None:
     owner_id = room["owner_participant_id"]
     resp = client.put(
         f"/api/v1/rooms/{room['room_id']}/items",
+        headers={"X-Owner-Token": room["owner_token"]},
         json={
             "owner_participant_id": owner_id,
             "items": [
@@ -819,6 +850,7 @@ def test_guest_flow_login_claim_reload_and_persist_selection(
 
     put_items = client.put(
         f"/api/v1/rooms/{room_id}/items",
+        headers={"X-Owner-Token": room["owner_token"]},
         json={
             "owner_participant_id": owner_id,
             "items": [
@@ -916,3 +948,163 @@ def test_guest_flow_login_claim_reload_and_persist_selection(
     assert "Открыть ссылку на перевод" in payment_page.text
     assert "Скопировать ссылку" in payment_page.text
     assert "Я оплатил" not in payment_page.text
+
+
+def test_upload_receipt_requires_valid_owner_token(client: TestClient) -> None:
+    """POST /receipt без X-Owner-Token или с неверным токеном возвращает 403."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+    image_bytes = _make_test_image_bytes()
+
+    with patch("app.services.ocr.httpx.AsyncClient.post", new=AsyncMock()) as mock_post:
+        no_header = client.post(
+            f"/api/v1/rooms/{room_id}/receipt",
+            files={"file": ("receipt.jpg", image_bytes, "image/jpeg")},
+        )
+        wrong_token = client.post(
+            f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": "invalid-token"},
+            files={"file": ("receipt.jpg", image_bytes, "image/jpeg")},
+        )
+
+    assert no_header.status_code == 403
+    assert wrong_token.status_code == 403
+    assert mock_post.await_count == 0
+
+
+def test_guest_pages_escape_xss_and_reject_invalid_room_id(client: TestClient) -> None:
+    """HTML-страницы не допускают Reflected XSS через room_id и валидируют формат кода."""
+    for path in (
+        "/r/<img src=x onerror=alert(1)>/success",
+        "/r/<script>",
+    ):
+        resp = client.get(path)
+        assert resp.status_code == 404
+        assert "<script>" not in resp.text
+        assert "<SCRIPT>" not in resp.text
+        assert "<img " not in resp.text
+        assert "<IMG " not in resp.text
+        assert "&lt;" in resp.text
+
+
+def test_upload_receipt_rejects_files_over_10mb(
+    client: TestClient, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Загрузка файла больше 10 МБ возвращает 413 Payload Too Large без вызова OCR."""
+    monkeypatch.setattr(settings, "receipts_dir", str(tmp_path))
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+    oversized = b"\xff\xd8\xff" + b"0" * (10 * 1024 * 1024 + 1)
+
+    with patch("app.services.ocr.httpx.AsyncClient.post", new=AsyncMock()) as mock_post:
+        resp = client.post(
+            f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
+            files={"file": ("../../evil.exe", oversized, "image/jpeg")},
+        )
+
+    assert resp.status_code == 413
+    assert mock_post.await_count == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_upload_receipt_ignores_client_filename_and_uses_uuid(
+    client: TestClient, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """upload_receipt игнорирует file.filename и сохраняет файл под UUID-именем."""
+    monkeypatch.setattr(settings, "receipts_dir", str(tmp_path))
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+    llm_items = [{"name": "Кофе", "price": 150.0, "quantity": 1}]
+
+    with patch(
+        "app.services.ocr.httpx.AsyncClient.post",
+        new=_mock_httpx_post(json.dumps(llm_items, ensure_ascii=False)),
+    ):
+        resp = client.post(
+            f"/api/v1/rooms/{room_id}/receipt",
+            headers={"X-Owner-Token": room["owner_token"]},
+            files={
+                "file": (
+                    "..\\..\\evil.exe",
+                    _make_test_image_bytes(image_format="PNG"),
+                    "image/png",
+                )
+            },
+        )
+
+    assert resp.status_code == 200
+    saved_files = list(tmp_path.iterdir())
+    assert len(saved_files) == 1
+    assert saved_files[0].name.startswith(f"receipts_{room_id}_")
+    assert saved_files[0].name.endswith(".png")
+    assert "evil" not in saved_files[0].name
+
+
+def test_put_items_preserves_concurrent_guest_claims(client: TestClient) -> None:
+    """PUT /items не затирает выбор гостей, сделанный параллельно в БД."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+    headers = {"X-Owner-Token": room["owner_token"]}
+
+    initial = client.put(
+        f"/api/v1/rooms/{room_id}/items",
+        headers=headers,
+        json={
+            "items": [
+                {
+                    "id": "i1",
+                    "name": "Пицца",
+                    "price": 500.0,
+                    "quantity": 1,
+                    "claimed_by": [],
+                }
+            ]
+        },
+    )
+    assert initial.status_code == 200
+
+    guest_id = client.post(
+        "/api/v1/auth/guest",
+        json={"room_id": room_id, "name": "Анна"},
+    ).json()["participant_id"]
+
+    claimed = client.post(
+        f"/api/v1/rooms/{room_id}/claim",
+        json={"item_id": "i1", "participant_id": guest_id},
+    )
+    assert claimed.status_code == 200
+
+    # Организатор отправляет правку цены со старым пустым claimed_by.
+    updated = client.put(
+        f"/api/v1/rooms/{room_id}/items",
+        headers=headers,
+        json={
+            "items": [
+                {
+                    "id": "i1",
+                    "name": "Пицца Пепперони",
+                    "price": 550.0,
+                    "quantity": 1,
+                    "claimed_by": [],
+                }
+            ]
+        },
+    )
+    assert updated.status_code == 200
+    data = updated.json()
+    assert data["items"][0]["claimed_by"] == [guest_id]
+    anna = next(p for p in data["participants"] if p["id"] == guest_id)
+    assert anna["total_owed"] == 550.0
+
+
+def test_gost_qr_uses_decimal_kopecks_precision() -> None:
+    """build_gost_payment_string считает копейки через Decimal ROUND_HALF_UP."""
+    from app.schemas import PaymentDetails
+    from app.services.qr_generator import build_gost_payment_string
+
+    payload = build_gost_payment_string(
+        payment_details=PaymentDetails(**SAMPLE_PAYMENT_DETAILS),
+        amount_rub=19.995,
+    )
+    assert "|Sum=2000|" in payload

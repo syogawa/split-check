@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
+import re
 from string import Template
 
 from fastapi import FastAPI, status
@@ -20,13 +21,25 @@ from app.storage import storage
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
+_ROOM_ID_RE = re.compile(r"^[A-Z0-9]{4,12}$")
+
+
+def _normalize_valid_room_id(room_id: str) -> str | None:
+    """Нормализует room_id и проверяет допустимый формат [A-Z0-9]{4,12}."""
+    normalized = room_id.strip().upper()
+    if not _ROOM_ID_RE.fullmatch(normalized):
+        return None
+    return normalized
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Создаёт DEMO-комнату в текущем хранилище при старте приложения."""
+    """Создаёт DEMO-комнату при старте и закрывает пул соединений при остановке."""
     seed_demo_room(storage)
-    yield
+    try:
+        yield
+    finally:
+        storage.close()
 
 
 app = FastAPI(
@@ -62,18 +75,22 @@ async def root_health_check() -> HealthResponse:
 
 
 @app.get("/r/{room_id}", response_class=HTMLResponse, tags=["Guest Web"])
-async def guest_room_page(room_id: str) -> HTMLResponse:
+def guest_room_page(room_id: str) -> HTMLResponse:
     """Гостевая веб-страница комнаты разделения чека."""
-    room = storage.get_room(room_id)
+    normalized_id = _normalize_valid_room_id(room_id)
+    room = storage.get_room(normalized_id) if normalized_id is not None else None
     if room is None:
+        safe_code = escape(room_id.strip().upper(), quote=True)
         html = _render_template(
             "error.html",
-            title="Комната не найдена",
-            message=f"Комната с кодом {room_id.strip().upper()} не существует.",
+            title=escape("Комната не найдена", quote=True),
+            message=f"Комната с кодом {safe_code} не существует.",
         )
         return HTMLResponse(content=html, status_code=status.HTTP_404_NOT_FOUND)
 
-    return HTMLResponse(content=_render_template("room.html", room_id=room.room_id))
+    return HTMLResponse(
+        content=_render_template("room.html", room_id=escape(room.room_id, quote=True))
+    )
 
 
 @app.get(
@@ -81,14 +98,16 @@ async def guest_room_page(room_id: str) -> HTMLResponse:
     response_class=HTMLResponse,
     tags=["Guest Web"],
 )
-async def guest_payment_page(room_id: str, participant_id: str) -> HTMLResponse:
+def guest_payment_page(room_id: str, participant_id: str) -> HTMLResponse:
     """Страница оплаты: сумма, ГОСТ-QR и ссылка на перевод без подтверждения оплаты."""
-    room = storage.get_room(room_id)
+    normalized_id = _normalize_valid_room_id(room_id)
+    room = storage.get_room(normalized_id) if normalized_id is not None else None
     if room is None:
+        safe_code = escape(room_id.strip().upper(), quote=True)
         html = _render_template(
             "error.html",
-            title="Комната не найдена",
-            message=f"Комната с кодом {room_id.strip().upper()} не существует.",
+            title=escape("Комната не найдена", quote=True),
+            message=f"Комната с кодом {safe_code} не существует.",
         )
         return HTMLResponse(content=html, status_code=status.HTTP_404_NOT_FOUND)
 
@@ -139,8 +158,17 @@ async def guest_payment_page(room_id: str, participant_id: str) -> HTMLResponse:
 
 
 @app.get("/r/{room_id}/success", response_class=HTMLResponse, tags=["Guest Web"])
-async def guest_success_page(room_id: str) -> HTMLResponse:
+def guest_success_page(room_id: str) -> HTMLResponse:
     """Нейтральный экран с напоминанием проверить перевод в банке, без статуса оплаты."""
+    normalized_id = _normalize_valid_room_id(room_id)
+    if normalized_id is None:
+        safe_code = escape(room_id.strip().upper(), quote=True)
+        html = _render_template(
+            "error.html",
+            title=escape("Комната не найдена", quote=True),
+            message=f"Комната с кодом {safe_code} не существует.",
+        )
+        return HTMLResponse(content=html, status_code=status.HTTP_404_NOT_FOUND)
     return HTMLResponse(
-        content=_render_template("success.html", room_id=room_id.strip().upper())
+        content=_render_template("success.html", room_id=escape(normalized_id, quote=True))
     )

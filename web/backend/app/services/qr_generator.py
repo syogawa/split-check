@@ -1,6 +1,7 @@
 """GOST R 56042-2014 payment string builder and QR code generator."""
 
 import base64
+from decimal import Decimal
 import io
 import math
 
@@ -8,6 +9,7 @@ import qrcode
 import qrcode.constants
 
 from app.schemas import PaymentDetails
+from app.services.split import to_kopecks
 
 DEFAULT_RECIPIENT_NAME = "Получатель"
 DEFAULT_BANK_NAME = "Банк получателя"
@@ -28,7 +30,7 @@ def build_gost_payment_string(
     if math.isnan(amount_rub) or math.isinf(amount_rub) or amount_rub < 0:
         raise ValueError("Сумма платежа должна быть неотрицательным конечным числом")
 
-    sum_kopecks = int(round(amount_rub * 100))
+    sum_kopecks = to_kopecks(Decimal(str(amount_rub)))
 
     name = _sanitize_gost_value(payment_details.recipient_name) or DEFAULT_RECIPIENT_NAME
     personal_acc = _sanitize_gost_value(payment_details.personal_acc)

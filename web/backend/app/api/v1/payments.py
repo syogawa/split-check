@@ -10,7 +10,7 @@ router = APIRouter(prefix="/rooms", tags=["Payments"])
 
 
 @router.get("/{room_id}/pay/{participant_id}", response_model=PaymentQRResponse)
-async def get_payment_data(room_id: str, participant_id: str) -> PaymentQRResponse:
+def get_payment_data(room_id: str, participant_id: str) -> PaymentQRResponse:
     """Возвращает сумму долга, ГОСТ-QR и, если задана, ссылку на перевод."""
     room = storage.get_room(room_id)
     if room is None:

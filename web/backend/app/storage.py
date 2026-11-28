@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import sqlite3
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import ClassVar
-
-import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from app.config import settings
 from app.schemas import Participant, PaymentDetails, ReceiptItem, RoomState
 from app.services.split import calculate_total_amount, recalculate_shares
+
+if TYPE_CHECKING:
+    import psycopg
 
 # Алфавит без визуально похожих символов (0/O, 1/I)
 _ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -85,147 +85,58 @@ class BaseRoomStorage(ABC):
         )
 
     @staticmethod
-    def _validate_owner(room: RoomState, owner_participant_id: str) -> None:
-        """Проверяет, что ID принадлежит организатору этой комнаты."""
-        owner = next(
-            (p for p in room.participants if p.id == owner_participant_id), None
-        )
+    def _new_owner_token() -> str:
+        """Генерирует криптостойкий секретный токен организатора комнаты."""
+        return secrets.token_urlsafe(32)
+
+    @staticmethod
+    def _validate_owner_token(
+        expected_token: str | None,
+        provided_token: str | None,
+    ) -> None:
+        """Проверяет секретный токен организатора в constant-time режиме."""
         if (
-            owner is None
-            or owner.name != room.owner_name
-            or not owner.id.startswith("owner-")
+            not expected_token
+            or not provided_token
+            or not secrets.compare_digest(expected_token, provided_token)
         ):
-            raise OwnerOnlyError("Only the room owner can edit receipt items")
+            raise OwnerOnlyError("Only the room owner can perform this action")
 
     @staticmethod
     def _apply_items(room: RoomState, items: list[ReceiptItem]) -> None:
-        """Заменяет позиции, убирая claim'ы несуществующих участников."""
+        """Заменяет позиции, сохраняя актуальные claim'ы и убирая несуществующих участников."""
         participant_ids = {participant.id for participant in room.participants}
-        room.items = [
-            item.model_copy(
-                update={
-                    "claimed_by": [
-                        participant_id
-                        for participant_id in item.claimed_by
-                        if participant_id in participant_ids
-                    ]
-                }
+        existing_claims = {
+            existing.id: existing.claimed_by for existing in room.items
+        }
+        merged_items: list[ReceiptItem] = []
+        for item in items:
+            combined_claims = (
+                [*existing_claims[item.id], *item.claimed_by]
+                if item.id in existing_claims
+                else item.claimed_by
             )
-            for item in items
-        ]
+            deduped_claims = list(
+                dict.fromkeys(
+                    participant_id
+                    for participant_id in combined_claims
+                    if participant_id in participant_ids
+                )
+            )
+            merged_items.append(
+                item.model_copy(update={"claimed_by": deduped_claims})
+            )
+        room.items = merged_items
         room.total_amount = calculate_total_amount(room.items)
         for participant in room.participants:
             participant.is_paid = False
         recalculate_shares(room.items, room.participants)
 
-    @abstractmethod
-    def create_room(
-        self,
-        owner_name: str,
-        payment_details: PaymentDetails,
-        payment_url: str | None = None,
-    ) -> RoomState:
-        """Создаёт новую комнату вместе с участником-организатором."""
-
-    @abstractmethod
-    def upsert_room(self, room: RoomState) -> RoomState:
-        """Создаёт или полностью заменяет комнату (используется демо-сидером)."""
-
-    @abstractmethod
-    def get_room(self, room_id: str) -> RoomState | None:
-        """Возвращает состояние комнаты или None, если комната не найдена."""
-
-    @abstractmethod
-    def add_participant(self, room_id: str, name: str) -> Participant:
-        """Создаёт участника в комнате сразу при входе гостя."""
-
-    @abstractmethod
-    def save_items(self, room_id: str, items: list[ReceiptItem]) -> RoomState:
-        """Сохраняет позиции чека и пересчитывает сумму."""
-
-    @abstractmethod
-    def replace_items(
-        self,
-        room_id: str,
-        owner_participant_id: str,
-        items: list[ReceiptItem],
-    ) -> RoomState:
-        """Заменяет позиции чека по запросу организатора."""
-
-    @abstractmethod
-    def toggle_claim(
-        self,
-        room_id: str,
-        item_id: str,
-        participant_id: str,
-        participant_name: str | None = None,
-    ) -> RoomState:
-        """Переключает отметку участника на позиции чека."""
-
-    @abstractmethod
-    def mark_paid(self, room_id: str, participant_id: str) -> RoomState:
-        """Отмечает участника как оплатившего свою долю."""
-
-    @abstractmethod
-    def clear(self) -> None:
-        """Удаляет все комнаты (для тестов и явного сброса)."""
-
-
-class InMemoryRoomStorage(BaseRoomStorage):
-    """In-memory хранилище комнат с расчётом долей через app.services.split."""
-
-    def __init__(self) -> None:
-        self._rooms: dict[str, RoomState] = {}
-
-    def _get_room_or_raise(self, room_id: str) -> RoomState:
-        normalized_id = self._normalize_room_id(room_id)
-        room = self._rooms.get(normalized_id)
-        if room is None:
-            raise RoomNotFoundError(f"Room '{normalized_id}' not found")
-        return room
-
-    def create_room(
-        self,
-        owner_name: str,
-        payment_details: PaymentDetails,
-        payment_url: str | None = None,
-    ) -> RoomState:
-        """Создаёт новую комнату и сохраняет её в памяти."""
-        while True:
-            room_id = self._generate_room_id()
-            if room_id not in self._rooms:
-                break
-        room = RoomState(
-            room_id=room_id,
-            owner_name=owner_name,
-            payment_details=payment_details,
-            items=[],
-            participants=[self._make_owner_participant(owner_name)],
-            total_amount=0.0,
-            payment_url=payment_url,
-        )
-        self._rooms[room_id] = room
-        return room
-
-    def upsert_room(self, room: RoomState) -> RoomState:
-        """Создаёт или заменяет комнату в памяти."""
-        room = self._with_normalized_id(room)
-        self._rooms[room.room_id] = room
-        return room
-
-    def get_room(self, room_id: str) -> RoomState | None:
-        """Возвращает состояние комнаты по `room_id` или `None`, если не найдена."""
-        room = self._rooms.get(self._normalize_room_id(room_id))
-        if room is None:
-            return None
-        recalculate_shares(room.items, room.participants)
-        return room
-
-    def add_participant(self, room_id: str, name: str) -> Participant:
-        """Добавляет гостя в комнату до первого выбора позиции."""
-        room = self._get_room_or_raise(room_id)
+    @classmethod
+    def _add_participant_to_room(cls, room: RoomState, name: str) -> Participant:
+        """Добавляет гостя в RoomState и пересчитывает доли."""
         participant = Participant(
-            id=self._new_participant_id("guest"),
+            id=cls._new_participant_id("guest"),
             name=name.strip() or name,
             total_owed=0.0,
             is_paid=False,
@@ -234,38 +145,23 @@ class InMemoryRoomStorage(BaseRoomStorage):
         recalculate_shares(room.items, room.participants)
         return participant
 
-    def save_items(self, room_id: str, items: list[ReceiptItem]) -> RoomState:
-        """Сохраняет распознанные позиции чека в комнату и обновляет общую сумму."""
-        room = self._get_room_or_raise(room_id)
+    @staticmethod
+    def _save_items_to_room(room: RoomState, items: list[ReceiptItem]) -> None:
+        """Сохраняет распознанные позиции в RoomState и пересчитывает сумму."""
         room.items = list(items)
         room.total_amount = calculate_total_amount(room.items)
         for participant in room.participants:
             participant.is_paid = False
         recalculate_shares(room.items, room.participants)
-        return room
 
-    def replace_items(
-        self,
-        room_id: str,
-        owner_participant_id: str,
-        items: list[ReceiptItem],
-    ) -> RoomState:
-        """Заменяет позиции чека и сбрасывает некорректные claim'ы."""
-        room = self._get_room_or_raise(room_id)
-        self._validate_owner(room, owner_participant_id)
-        self._apply_items(room, items)
-        return room
-
-    def toggle_claim(
-        self,
-        room_id: str,
+    @staticmethod
+    def _toggle_claim_in_room(
+        room: RoomState,
         item_id: str,
         participant_id: str,
         participant_name: str | None = None,
-    ) -> RoomState:
-        """Переключает отметку участника на позиции чека (claim / unclaim)."""
-        room = self._get_room_or_raise(room_id)
-
+    ) -> None:
+        """Переключает отметку участника на позиции в RoomState и пересчитывает доли."""
         target_item = next((item for item in room.items if item.id == item_id), None)
         if target_item is None:
             raise ItemNotFoundError(
@@ -298,11 +194,10 @@ class InMemoryRoomStorage(BaseRoomStorage):
         for p in room.participants:
             if p.total_owed != previous_owed.get(p.id, 0.0):
                 p.is_paid = False
-        return room
 
-    def mark_paid(self, room_id: str, participant_id: str) -> RoomState:
-        """Отмечает участника как оплатившего свою долю."""
-        room = self._get_room_or_raise(room_id)
+    @staticmethod
+    def _mark_paid_in_room(room: RoomState, participant_id: str) -> None:
+        """Отмечает участника как оплатившего свою долю в RoomState."""
         participant = next(
             (p for p in room.participants if p.id == participant_id),
             None,
@@ -311,13 +206,180 @@ class InMemoryRoomStorage(BaseRoomStorage):
             raise ParticipantNotFoundError(
                 f"Participant '{participant_id}' not found in room '{room.room_id}'"
             )
-
         participant.is_paid = True
+
+    @abstractmethod
+    def create_room(
+        self,
+        owner_name: str,
+        payment_details: PaymentDetails,
+        payment_url: str | None = None,
+    ) -> RoomState:
+        """Создаёт новую комнату вместе с участником-организатором."""
+
+    @abstractmethod
+    def upsert_room(self, room: RoomState) -> RoomState:
+        """Создаёт или полностью заменяет комнату (используется демо-сидером)."""
+
+    @abstractmethod
+    def get_room(self, room_id: str) -> RoomState | None:
+        """Возвращает состояние комнаты или None, если комната не найдена."""
+
+    @abstractmethod
+    def add_participant(self, room_id: str, name: str) -> Participant:
+        """Создаёт участника в комнате сразу при входе гостя."""
+
+    @abstractmethod
+    def save_items(self, room_id: str, items: list[ReceiptItem]) -> RoomState:
+        """Сохраняет позиции чека и пересчитывает сумму."""
+
+    @abstractmethod
+    def get_owner_token(self, room_id: str) -> str | None:
+        """Возвращает секретный токен организатора комнаты или None."""
+
+    @abstractmethod
+    def verify_owner_token(self, room_id: str, owner_token: str | None) -> None:
+        """Проверяет токен организатора для комнаты; бросает RoomNotFoundError или OwnerOnlyError."""
+
+    @abstractmethod
+    def replace_items(
+        self,
+        room_id: str,
+        owner_token: str | None,
+        items: list[ReceiptItem],
+    ) -> RoomState:
+        """Заменяет позиции чека по запросу организатора."""
+
+    @abstractmethod
+    def toggle_claim(
+        self,
+        room_id: str,
+        item_id: str,
+        participant_id: str,
+        participant_name: str | None = None,
+    ) -> RoomState:
+        """Переключает отметку участника на позиции чека."""
+
+    @abstractmethod
+    def mark_paid(self, room_id: str, participant_id: str) -> RoomState:
+        """Отмечает участника как оплатившего свою долю."""
+
+    @abstractmethod
+    def clear(self) -> None:
+        """Удаляет все комнаты (для тестов и явного сброса)."""
+
+    def close(self) -> None:
+        """Освобождает ресурсы хранилища (например, пул соединений)."""
+        return None
+
+
+class InMemoryRoomStorage(BaseRoomStorage):
+    """In-memory хранилище комнат с расчётом долей через app.services.split."""
+
+    def __init__(self) -> None:
+        self._rooms: dict[str, RoomState] = {}
+        self._owner_tokens: dict[str, str] = {}
+
+    def _get_room_or_raise(self, room_id: str) -> RoomState:
+        normalized_id = self._normalize_room_id(room_id)
+        room = self._rooms.get(normalized_id)
+        if room is None:
+            raise RoomNotFoundError(f"Room '{normalized_id}' not found")
+        return room
+
+    def create_room(
+        self,
+        owner_name: str,
+        payment_details: PaymentDetails,
+        payment_url: str | None = None,
+    ) -> RoomState:
+        """Создаёт новую комнату и сохраняет её в памяти."""
+        while True:
+            room_id = self._generate_room_id()
+            if room_id not in self._rooms:
+                break
+        room = RoomState(
+            room_id=room_id,
+            owner_name=owner_name,
+            payment_details=payment_details,
+            items=[],
+            participants=[self._make_owner_participant(owner_name)],
+            total_amount=0.0,
+            payment_url=payment_url,
+        )
+        self._rooms[room_id] = room
+        self._owner_tokens[room_id] = self._new_owner_token()
+        return room
+
+    def upsert_room(self, room: RoomState) -> RoomState:
+        """Создаёт или заменяет комнату в памяти."""
+        room = self._with_normalized_id(room)
+        self._rooms[room.room_id] = room
+        self._owner_tokens.setdefault(room.room_id, self._new_owner_token())
+        return room
+
+    def get_owner_token(self, room_id: str) -> str | None:
+        """Возвращает секретный токен организатора комнаты или None."""
+        return self._owner_tokens.get(self._normalize_room_id(room_id))
+
+    def verify_owner_token(self, room_id: str, owner_token: str | None) -> None:
+        """Проверяет секретный токен организатора комнаты."""
+        room = self._get_room_or_raise(room_id)
+        self._validate_owner_token(self._owner_tokens.get(room.room_id), owner_token)
+
+    def get_room(self, room_id: str) -> RoomState | None:
+        """Возвращает состояние комнаты по `room_id` или `None`, если не найдена."""
+        room = self._rooms.get(self._normalize_room_id(room_id))
+        if room is None:
+            return None
+        recalculate_shares(room.items, room.participants)
+        return room
+
+    def add_participant(self, room_id: str, name: str) -> Participant:
+        """Добавляет гостя в комнату до первого выбора позиции."""
+        room = self._get_room_or_raise(room_id)
+        return self._add_participant_to_room(room, name)
+
+    def save_items(self, room_id: str, items: list[ReceiptItem]) -> RoomState:
+        """Сохраняет распознанные позиции чека в комнату и обновляет общую сумму."""
+        room = self._get_room_or_raise(room_id)
+        self._save_items_to_room(room, items)
+        return room
+
+    def replace_items(
+        self,
+        room_id: str,
+        owner_token: str | None,
+        items: list[ReceiptItem],
+    ) -> RoomState:
+        """Заменяет позиции чека и сбрасывает некорректные claim'ы."""
+        room = self._get_room_or_raise(room_id)
+        self._validate_owner_token(self._owner_tokens.get(room.room_id), owner_token)
+        self._apply_items(room, items)
+        return room
+
+    def toggle_claim(
+        self,
+        room_id: str,
+        item_id: str,
+        participant_id: str,
+        participant_name: str | None = None,
+    ) -> RoomState:
+        """Переключает отметку участника на позиции чека (claim / unclaim)."""
+        room = self._get_room_or_raise(room_id)
+        self._toggle_claim_in_room(room, item_id, participant_id, participant_name)
+        return room
+
+    def mark_paid(self, room_id: str, participant_id: str) -> RoomState:
+        """Отмечает участника как оплатившего свою долю."""
+        room = self._get_room_or_raise(room_id)
+        self._mark_paid_in_room(room, participant_id)
         return room
 
     def clear(self) -> None:
         """Удаляет все комнаты из памяти."""
         self._rooms.clear()
+        self._owner_tokens.clear()
 
 
 class SQLiteRoomStorage(BaseRoomStorage):
@@ -374,31 +436,68 @@ class SQLiteRoomStorage(BaseRoomStorage):
             connection.close()
 
     @staticmethod
-    def _fetch_room(
+    def _deserialize_room(raw_json: str) -> tuple[RoomState, str | None]:
+        data: dict[str, Any] = json.loads(raw_json)
+        owner_token = data.pop("_owner_token", None)
+        return RoomState.model_validate(data), (
+            str(owner_token) if isinstance(owner_token, str) else None
+        )
+
+    @staticmethod
+    def _serialize_room(room: RoomState, owner_token: str | None) -> str:
+        payload = room.model_dump(mode="json")
+        if owner_token is not None:
+            payload["_owner_token"] = owner_token
+        return json.dumps(payload, ensure_ascii=False)
+
+    @classmethod
+    def _fetch_room_record(
+        cls,
         connection: sqlite3.Connection,
         normalized_room_id: str,
-    ) -> RoomState | None:
+    ) -> tuple[RoomState, str | None] | None:
         row = connection.execute(
             "SELECT state_json FROM rooms WHERE room_id = ?",
             (normalized_room_id,),
         ).fetchone()
         if row is None:
             return None
-        return RoomState.model_validate_json(row["state_json"])
+        return cls._deserialize_room(row["state_json"])
+
+    @classmethod
+    def _fetch_room(
+        cls,
+        connection: sqlite3.Connection,
+        normalized_room_id: str,
+    ) -> RoomState | None:
+        record = cls._fetch_room_record(connection, normalized_room_id)
+        return record[0] if record is not None else None
+
+    def _get_room_record_or_raise(
+        self,
+        connection: sqlite3.Connection,
+        room_id: str,
+    ) -> tuple[RoomState, str | None]:
+        normalized_id = self._normalize_room_id(room_id)
+        record = self._fetch_room_record(connection, normalized_id)
+        if record is None:
+            raise RoomNotFoundError(f"Room '{normalized_id}' not found")
+        return record
 
     def _get_room_or_raise(
         self,
         connection: sqlite3.Connection,
         room_id: str,
     ) -> RoomState:
-        normalized_id = self._normalize_room_id(room_id)
-        room = self._fetch_room(connection, normalized_id)
-        if room is None:
-            raise RoomNotFoundError(f"Room '{normalized_id}' not found")
-        return room
+        return self._get_room_record_or_raise(connection, room_id)[0]
 
-    @staticmethod
-    def _save_room(connection: sqlite3.Connection, room: RoomState) -> None:
+    @classmethod
+    def _save_room(
+        cls,
+        connection: sqlite3.Connection,
+        room: RoomState,
+        owner_token: str | None = None,
+    ) -> None:
         connection.execute(
             """
             INSERT INTO rooms (room_id, state_json, updated_at)
@@ -407,7 +506,7 @@ class SQLiteRoomStorage(BaseRoomStorage):
                 state_json = excluded.state_json,
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (room.room_id, room.model_dump_json()),
+            (room.room_id, cls._serialize_room(room, owner_token)),
         )
 
     def create_room(
@@ -417,6 +516,7 @@ class SQLiteRoomStorage(BaseRoomStorage):
         payment_url: str | None = None,
     ) -> RoomState:
         """Создаёт комнату с уникальным кодом в транзакции."""
+        owner_token = self._new_owner_token()
         while True:
             room = RoomState(
                 room_id=self._generate_room_id(),
@@ -433,15 +533,42 @@ class SQLiteRoomStorage(BaseRoomStorage):
                     (room.room_id,),
                 ).fetchone()
                 if exists is None:
-                    self._save_room(connection, room)
+                    self._save_room(connection, room, owner_token)
                     return room
 
     def upsert_room(self, room: RoomState) -> RoomState:
         """Создаёт или заменяет комнату в БД."""
         room = self._with_normalized_id(room)
         with self._transaction() as connection:
-            self._save_room(connection, room)
+            existing = self._fetch_room_record(connection, room.room_id)
+            owner_token = (
+                existing[1]
+                if existing is not None and existing[1]
+                else self._new_owner_token()
+            )
+            self._save_room(connection, room, owner_token)
         return room
+
+    def get_owner_token(self, room_id: str) -> str | None:
+        """Возвращает секретный токен организатора комнаты или None."""
+        connection = self._connect()
+        try:
+            record = self._fetch_room_record(
+                connection,
+                self._normalize_room_id(room_id),
+            )
+        finally:
+            connection.close()
+        return record[1] if record is not None else None
+
+    def verify_owner_token(self, room_id: str, owner_token: str | None) -> None:
+        """Проверяет секретный токен организатора комнаты."""
+        connection = self._connect()
+        try:
+            _, stored_token = self._get_room_record_or_raise(connection, room_id)
+        finally:
+            connection.close()
+        self._validate_owner_token(stored_token, owner_token)
 
     def get_room(self, room_id: str) -> RoomState | None:
         """Возвращает комнату из БД или None, если она не найдена."""
@@ -462,42 +589,31 @@ class SQLiteRoomStorage(BaseRoomStorage):
     def add_participant(self, room_id: str, name: str) -> Participant:
         """Атомарно добавляет гостя в комнату."""
         with self._transaction() as connection:
-            room = self._get_room_or_raise(connection, room_id)
-            participant = Participant(
-                id=self._new_participant_id("guest"),
-                name=name.strip() or name,
-                total_owed=0.0,
-                is_paid=False,
-            )
-            room.participants.append(participant)
-            recalculate_shares(room.items, room.participants)
-            self._save_room(connection, room)
+            room, stored_token = self._get_room_record_or_raise(connection, room_id)
+            participant = self._add_participant_to_room(room, name)
+            self._save_room(connection, room, stored_token)
             return participant
 
     def save_items(self, room_id: str, items: list[ReceiptItem]) -> RoomState:
         """Атомарно сохраняет позиции чека и пересчитывает сумму."""
         with self._transaction() as connection:
-            room = self._get_room_or_raise(connection, room_id)
-            room.items = list(items)
-            room.total_amount = calculate_total_amount(room.items)
-            for participant in room.participants:
-                participant.is_paid = False
-            recalculate_shares(room.items, room.participants)
-            self._save_room(connection, room)
+            room, stored_token = self._get_room_record_or_raise(connection, room_id)
+            self._save_items_to_room(room, items)
+            self._save_room(connection, room, stored_token)
             return room
 
     def replace_items(
         self,
         room_id: str,
-        owner_participant_id: str,
+        owner_token: str | None,
         items: list[ReceiptItem],
     ) -> RoomState:
         """Атомарно заменяет позиции чека по запросу организатора."""
         with self._transaction() as connection:
-            room = self._get_room_or_raise(connection, room_id)
-            self._validate_owner(room, owner_participant_id)
+            room, stored_token = self._get_room_record_or_raise(connection, room_id)
+            self._validate_owner_token(stored_token, owner_token)
             self._apply_items(room, items)
-            self._save_room(connection, room)
+            self._save_room(connection, room, stored_token)
             return room
 
     def toggle_claim(
@@ -509,61 +625,17 @@ class SQLiteRoomStorage(BaseRoomStorage):
     ) -> RoomState:
         """Атомарно переключает отметку участника на позиции чека."""
         with self._transaction() as connection:
-            room = self._get_room_or_raise(connection, room_id)
-
-            target_item = next(
-                (item for item in room.items if item.id == item_id), None
-            )
-            if target_item is None:
-                raise ItemNotFoundError(
-                    f"Receipt item '{item_id}' not found in room '{room.room_id}'"
-                )
-
-            participant = next(
-                (p for p in room.participants if p.id == participant_id),
-                None,
-            )
-            if participant is None:
-                participant = Participant(
-                    id=participant_id,
-                    name=participant_name or participant_id,
-                    total_owed=0.0,
-                    is_paid=False,
-                )
-                room.participants.append(participant)
-            elif participant_name:
-                participant.name = participant_name
-
-            previous_owed = {p.id: p.total_owed for p in room.participants}
-
-            if participant_id in target_item.claimed_by:
-                target_item.claimed_by.remove(participant_id)
-            else:
-                target_item.claimed_by.append(participant_id)
-
-            recalculate_shares(room.items, room.participants)
-            for p in room.participants:
-                if p.total_owed != previous_owed.get(p.id, 0.0):
-                    p.is_paid = False
-
-            self._save_room(connection, room)
+            room, stored_token = self._get_room_record_or_raise(connection, room_id)
+            self._toggle_claim_in_room(room, item_id, participant_id, participant_name)
+            self._save_room(connection, room, stored_token)
             return room
 
     def mark_paid(self, room_id: str, participant_id: str) -> RoomState:
         """Атомарно отмечает участника как оплатившего свою долю."""
         with self._transaction() as connection:
-            room = self._get_room_or_raise(connection, room_id)
-            participant = next(
-                (p for p in room.participants if p.id == participant_id),
-                None,
-            )
-            if participant is None:
-                raise ParticipantNotFoundError(
-                    f"Participant '{participant_id}' not found in room '{room.room_id}'"
-                )
-
-            participant.is_paid = True
-            self._save_room(connection, room)
+            room, stored_token = self._get_room_record_or_raise(connection, room_id)
+            self._mark_paid_in_room(room, participant_id)
+            self._save_room(connection, room, stored_token)
             return room
 
     def clear(self) -> None:
@@ -576,23 +648,57 @@ class PostgresRoomStorage(BaseRoomStorage):
     """PostgreSQL-хранилище: весь RoomState хранится в одном JSONB-поле."""
 
     def __init__(self, dsn: str) -> None:
-        self.dsn = _psycopg_dsn(dsn)
+        from psycopg.rows import dict_row
+        from psycopg.types.json import Jsonb
+        from psycopg_pool import ConnectionPool
 
-    def _connect(self) -> psycopg.Connection:
-        return psycopg.connect(self.dsn, row_factory=dict_row)
+        self._jsonb = Jsonb
+        self.dsn = _psycopg_dsn(dsn)
+        self._pool = ConnectionPool(
+            conninfo=self.dsn,
+            min_size=1,
+            max_size=10,
+            kwargs={"row_factory": dict_row},
+            open=True,
+        )
+
+    def close(self) -> None:
+        """Закрывает пул соединений PostgreSQL."""
+        self._pool.close()
+
+    @contextmanager
+    def _connect(self) -> Iterator[psycopg.Connection]:
+        with self._pool.connection() as connection:
+            yield connection
 
     @contextmanager
     def _transaction(self) -> Iterator[psycopg.Connection]:
-        with self._connect() as connection, connection.transaction():
+        with self._pool.connection() as connection, connection.transaction():
             yield connection
 
     @staticmethod
-    def _fetch_room(
+    def _deserialize_room(raw_json: dict[str, Any]) -> tuple[RoomState, str | None]:
+        data = dict(raw_json)
+        owner_token = data.pop("_owner_token", None)
+        return RoomState.model_validate(data), (
+            str(owner_token) if isinstance(owner_token, str) else None
+        )
+
+    @staticmethod
+    def _serialize_room(room: RoomState, owner_token: str | None) -> dict[str, Any]:
+        payload = room.model_dump(mode="json")
+        if owner_token is not None:
+            payload["_owner_token"] = owner_token
+        return payload
+
+    @classmethod
+    def _fetch_room_record(
+        cls,
         cursor: psycopg.Cursor,
         normalized_room_id: str,
         *,
         for_update: bool = False,
-    ) -> RoomState | None:
+    ) -> tuple[RoomState, str | None] | None:
         query = "SELECT state_json FROM rooms WHERE room_id = %s"
         if for_update:
             query += " FOR UPDATE"
@@ -600,7 +706,33 @@ class PostgresRoomStorage(BaseRoomStorage):
         row = cursor.fetchone()
         if row is None:
             return None
-        return RoomState.model_validate(row["state_json"])
+        return cls._deserialize_room(row["state_json"])
+
+    @classmethod
+    def _fetch_room(
+        cls,
+        cursor: psycopg.Cursor,
+        normalized_room_id: str,
+        *,
+        for_update: bool = False,
+    ) -> RoomState | None:
+        record = cls._fetch_room_record(
+            cursor, normalized_room_id, for_update=for_update
+        )
+        return record[0] if record is not None else None
+
+    def _get_room_record_or_raise(
+        self,
+        cursor: psycopg.Cursor,
+        room_id: str,
+        *,
+        for_update: bool = False,
+    ) -> tuple[RoomState, str | None]:
+        normalized_id = self._normalize_room_id(room_id)
+        record = self._fetch_room_record(cursor, normalized_id, for_update=for_update)
+        if record is None:
+            raise RoomNotFoundError(f"Room '{normalized_id}' not found")
+        return record
 
     def _get_room_or_raise(
         self,
@@ -609,14 +741,14 @@ class PostgresRoomStorage(BaseRoomStorage):
         *,
         for_update: bool = False,
     ) -> RoomState:
-        normalized_id = self._normalize_room_id(room_id)
-        room = self._fetch_room(cursor, normalized_id, for_update=for_update)
-        if room is None:
-            raise RoomNotFoundError(f"Room '{normalized_id}' not found")
-        return room
+        return self._get_room_record_or_raise(cursor, room_id, for_update=for_update)[0]
 
-    @staticmethod
-    def _save_room(cursor: psycopg.Cursor, room: RoomState) -> None:
+    def _save_room(
+        self,
+        cursor: psycopg.Cursor,
+        room: RoomState,
+        owner_token: str | None = None,
+    ) -> None:
         cursor.execute(
             """
             INSERT INTO rooms (room_id, state_json, updated_at)
@@ -625,7 +757,7 @@ class PostgresRoomStorage(BaseRoomStorage):
                 state_json = EXCLUDED.state_json,
                 updated_at = NOW()
             """,
-            (room.room_id, Jsonb(room.model_dump(mode="json"))),
+            (room.room_id, self._jsonb(self._serialize_room(room, owner_token))),
         )
 
     def create_room(
@@ -635,6 +767,7 @@ class PostgresRoomStorage(BaseRoomStorage):
         payment_url: str | None = None,
     ) -> RoomState:
         """Создаёт комнату с уникальным кодом в PostgreSQL."""
+        owner_token = self._new_owner_token()
         while True:
             room = RoomState(
                 room_id=self._generate_room_id(),
@@ -653,7 +786,10 @@ class PostgresRoomStorage(BaseRoomStorage):
                     ON CONFLICT (room_id) DO NOTHING
                     RETURNING room_id
                     """,
-                    (room.room_id, Jsonb(room.model_dump(mode="json"))),
+                    (
+                        room.room_id,
+                        self._jsonb(self._serialize_room(room, owner_token)),
+                    ),
                 )
                 if cursor.fetchone() is not None:
                     return room
@@ -661,8 +797,24 @@ class PostgresRoomStorage(BaseRoomStorage):
     def upsert_room(self, room: RoomState) -> RoomState:
         room = self._with_normalized_id(room)
         with self._transaction() as connection, connection.cursor() as cursor:
-            self._save_room(cursor, room)
+            existing = self._fetch_room_record(cursor, room.room_id, for_update=True)
+            owner_token = (
+                existing[1]
+                if existing is not None and existing[1]
+                else self._new_owner_token()
+            )
+            self._save_room(cursor, room, owner_token)
         return room
+
+    def get_owner_token(self, room_id: str) -> str | None:
+        with self._connect() as connection, connection.cursor() as cursor:
+            record = self._fetch_room_record(cursor, self._normalize_room_id(room_id))
+        return record[1] if record is not None else None
+
+    def verify_owner_token(self, room_id: str, owner_token: str | None) -> None:
+        with self._connect() as connection, connection.cursor() as cursor:
+            _, stored_token = self._get_room_record_or_raise(cursor, room_id)
+        self._validate_owner_token(stored_token, owner_token)
 
     def get_room(self, room_id: str) -> RoomState | None:
         with self._connect() as connection, connection.cursor() as cursor:
@@ -674,40 +826,35 @@ class PostgresRoomStorage(BaseRoomStorage):
 
     def add_participant(self, room_id: str, name: str) -> Participant:
         with self._transaction() as connection, connection.cursor() as cursor:
-            room = self._get_room_or_raise(cursor, room_id, for_update=True)
-            participant = Participant(
-                id=self._new_participant_id("guest"),
-                name=name.strip() or name,
-                total_owed=0.0,
-                is_paid=False,
+            room, stored_token = self._get_room_record_or_raise(
+                cursor, room_id, for_update=True
             )
-            room.participants.append(participant)
-            recalculate_shares(room.items, room.participants)
-            self._save_room(cursor, room)
+            participant = self._add_participant_to_room(room, name)
+            self._save_room(cursor, room, stored_token)
             return participant
 
     def save_items(self, room_id: str, items: list[ReceiptItem]) -> RoomState:
         with self._transaction() as connection, connection.cursor() as cursor:
-            room = self._get_room_or_raise(cursor, room_id, for_update=True)
-            room.items = list(items)
-            room.total_amount = calculate_total_amount(room.items)
-            for participant in room.participants:
-                participant.is_paid = False
-            recalculate_shares(room.items, room.participants)
-            self._save_room(cursor, room)
+            room, stored_token = self._get_room_record_or_raise(
+                cursor, room_id, for_update=True
+            )
+            self._save_items_to_room(room, items)
+            self._save_room(cursor, room, stored_token)
             return room
 
     def replace_items(
         self,
         room_id: str,
-        owner_participant_id: str,
+        owner_token: str | None,
         items: list[ReceiptItem],
     ) -> RoomState:
         with self._transaction() as connection, connection.cursor() as cursor:
-            room = self._get_room_or_raise(cursor, room_id, for_update=True)
-            self._validate_owner(room, owner_participant_id)
+            room, stored_token = self._get_room_record_or_raise(
+                cursor, room_id, for_update=True
+            )
+            self._validate_owner_token(stored_token, owner_token)
             self._apply_items(room, items)
-            self._save_room(cursor, room)
+            self._save_room(cursor, room, stored_token)
             return room
 
     def toggle_claim(
@@ -718,86 +865,25 @@ class PostgresRoomStorage(BaseRoomStorage):
         participant_name: str | None = None,
     ) -> RoomState:
         with self._transaction() as connection, connection.cursor() as cursor:
-            room = self._get_room_or_raise(cursor, room_id, for_update=True)
-
-            target_item = next(
-                (item for item in room.items if item.id == item_id), None
+            room, stored_token = self._get_room_record_or_raise(
+                cursor, room_id, for_update=True
             )
-            if target_item is None:
-                raise ItemNotFoundError(
-                    f"Receipt item '{item_id}' not found in room '{room.room_id}'"
-                )
-
-            participant = next(
-                (p for p in room.participants if p.id == participant_id),
-                None,
-            )
-            if participant is None:
-                participant = Participant(
-                    id=participant_id,
-                    name=participant_name or participant_id,
-                    total_owed=0.0,
-                    is_paid=False,
-                )
-                room.participants.append(participant)
-            elif participant_name:
-                participant.name = participant_name
-
-            previous_owed = {p.id: p.total_owed for p in room.participants}
-
-            if participant_id in target_item.claimed_by:
-                target_item.claimed_by.remove(participant_id)
-            else:
-                target_item.claimed_by.append(participant_id)
-
-            recalculate_shares(room.items, room.participants)
-            for p in room.participants:
-                if p.total_owed != previous_owed.get(p.id, 0.0):
-                    p.is_paid = False
-
-            self._save_room(cursor, room)
+            self._toggle_claim_in_room(room, item_id, participant_id, participant_name)
+            self._save_room(cursor, room, stored_token)
             return room
 
     def mark_paid(self, room_id: str, participant_id: str) -> RoomState:
         with self._transaction() as connection, connection.cursor() as cursor:
-            room = self._get_room_or_raise(cursor, room_id, for_update=True)
-            participant = next(
-                (p for p in room.participants if p.id == participant_id),
-                None,
+            room, stored_token = self._get_room_record_or_raise(
+                cursor, room_id, for_update=True
             )
-            if participant is None:
-                raise ParticipantNotFoundError(
-                    f"Participant '{participant_id}' not found in room '{room.room_id}'"
-                )
-
-            participant.is_paid = True
-            self._save_room(cursor, room)
+            self._mark_paid_in_room(room, participant_id)
+            self._save_room(cursor, room, stored_token)
             return room
 
     def clear(self) -> None:
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("DELETE FROM rooms")
-
-
-class _NoOpRoomsCompat:
-    """Совместимость со старым `storage._rooms.clear()` для postgres-_backend'а.
-
-    Тесты переключают `STORAGE_BACKEND` на local/memory сразу после вызова, поэтому
-    реальная очистка БД здесь не требуется. Явная очистка — через `storage.clear()`.
-    """
-
-    def clear(self) -> None:
-        return None
-
-
-class _SQLiteRoomsCompat:
-    """Совместимость со старым тестовым сбросом `storage._rooms.clear()`."""
-
-    def __init__(self, storage: SQLiteRoomStorage) -> None:
-        self._storage = storage
-
-    def clear(self) -> None:
-        self._storage.clear()
 
 
 class RoomStorageRouter(BaseRoomStorage):
@@ -841,16 +927,6 @@ class RoomStorageRouter(BaseRoomStorage):
             "expected postgres, sqlite, local or memory"
         )
 
-    @property
-    def _rooms(self) -> object:
-        """Совместимость со старым тестовым сбросом `storage._rooms.clear()`."""
-        backend = self.backend
-        if backend in self._POSTGRES_BACKENDS:
-            return _NoOpRoomsCompat()
-        if backend in self._MEMORY_BACKENDS:
-            return self._memory._rooms
-        return _SQLiteRoomsCompat(self._active())
-
     def create_room(
         self,
         owner_name: str,
@@ -861,6 +937,12 @@ class RoomStorageRouter(BaseRoomStorage):
 
     def upsert_room(self, room: RoomState) -> RoomState:
         return self._active().upsert_room(room)
+
+    def get_owner_token(self, room_id: str) -> str | None:
+        return self._active().get_owner_token(room_id)
+
+    def verify_owner_token(self, room_id: str, owner_token: str | None) -> None:
+        self._active().verify_owner_token(room_id, owner_token)
 
     def get_room(self, room_id: str) -> RoomState | None:
         return self._active().get_room(room_id)
@@ -874,10 +956,10 @@ class RoomStorageRouter(BaseRoomStorage):
     def replace_items(
         self,
         room_id: str,
-        owner_participant_id: str,
+        owner_token: str | None,
         items: list[ReceiptItem],
     ) -> RoomState:
-        return self._active().replace_items(room_id, owner_participant_id, items)
+        return self._active().replace_items(room_id, owner_token, items)
 
     def toggle_claim(
         self,
@@ -898,6 +980,12 @@ class RoomStorageRouter(BaseRoomStorage):
 
     def clear(self) -> None:
         self._active().clear()
+
+    def close(self) -> None:
+        if self._postgres is not None:
+            self._postgres.close()
+            self._postgres = None
+            self._postgres_dsn = None
 
 
 storage = RoomStorageRouter()

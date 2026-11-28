@@ -164,7 +164,7 @@ async def parse_receipt_image(
         )
 
     try:
-        compressed_bytes = _compress_image(image_bytes)
+        compressed_bytes = await asyncio.to_thread(_compress_image, image_bytes)
     except ValueError as exc:
         raise OcrError(str(exc), retryable=False) from exc
 

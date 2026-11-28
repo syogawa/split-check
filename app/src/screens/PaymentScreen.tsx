@@ -58,11 +58,14 @@ export function PaymentScreen({ route }: Props) {
     }
     setAssigningId(participantId);
     try {
-      for (const item of room.items) {
-        if (!item.claimed_by.includes(participantId)) {
-          await splitBillApi.claimItem(roomId, item.id, participantId);
-        }
-      }
+      const unclaimedItems = room.items.filter(
+        (item) => !item.claimed_by.includes(participantId)
+      );
+      await Promise.all(
+        unclaimedItems.map((item) =>
+          splitBillApi.claimItem(roomId, item.id, participantId)
+        )
+      );
       await refresh();
     } catch (assignError) {
       setActionError(toMessage(assignError));

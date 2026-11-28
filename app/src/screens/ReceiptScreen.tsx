@@ -25,7 +25,7 @@ interface OcrFailure {
 type Props = NativeStackScreenProps<RootStackParamList, "Receipt">;
 
 export function ReceiptScreen({ route, navigation }: Props) {
-  const { roomId } = route.params;
+  const { roomId, ownerToken } = route.params;
   const { room, loading, error, refresh } = useOrganizerRoom(roomId);
   const [uploading, setUploading] = useState(false);
   const [ocrFailure, setOcrFailure] = useState<OcrFailure | null>(null);
@@ -54,7 +54,7 @@ export function ReceiptScreen({ route, navigation }: Props) {
     setPhotoName(asset.fileName ?? "receipt.jpg");
     setUploading(true);
     try {
-      const updated = await splitBillApi.uploadReceipt(roomId, {
+      const updated = await splitBillApi.uploadReceipt(roomId, ownerToken, {
         uri: asset.uri,
         name: asset.fileName ?? `receipt-${Date.now()}.jpg`,
         type: asset.mimeType ?? "image/jpeg",

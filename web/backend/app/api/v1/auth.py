@@ -9,7 +9,7 @@ router = APIRouter(prefix="/auth", tags=["Auth"])
 
 
 @router.post("/guest", response_model=GuestAuthResponse)
-async def create_guest_participant(payload: GuestAuthRequest) -> GuestAuthResponse:
+def create_guest_participant(payload: GuestAuthRequest) -> GuestAuthResponse:
     """Создаёт участника в комнате сразу, до первого выбора позиции."""
     try:
         participant = storage.add_participant(payload.room_id, payload.name)

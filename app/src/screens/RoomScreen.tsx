@@ -2,6 +2,7 @@ import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   ScrollView,
   StyleSheet,
   Text,
@@ -32,15 +33,17 @@ function toEditable(items: ReceiptItemDto[]): EditableReceiptItem[] {
 }
 
 export function RoomScreen({ route, navigation }: Props) {
-  const { roomId, ownerParticipantId } = route.params;
-  const { room, loading, error, refresh } = useOrganizerRoom(roomId);
+  const { roomId, ownerToken } = route.params;
+  const { room, setRoom, loading, error, refresh } = useOrganizerRoom(roomId);
   const [draft, setDraft] = useState<EditableReceiptItem[] | null>(null);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (room && draft === null) {
       setDraft(toEditable(room.items));
+      setHasUnsavedChanges(false);
     }
   }, [room, draft]);
 
@@ -50,11 +53,13 @@ export function RoomScreen({ route, navigation }: Props) {
         item.id === id ? { ...item, ...patch } : item
       )
     );
+    setHasUnsavedChanges(true);
     setMessage(null);
   }
 
   function removeItem(id: string) {
     setDraft((previous) => (previous ?? []).filter((item) => item.id !== id));
+    setHasUnsavedChanges(true);
     setMessage(null);
   }
 
@@ -64,10 +69,11 @@ export function RoomScreen({ route, navigation }: Props) {
       ...(previous ?? []),
       { id, name: "", price: "0", quantity: "1", claimed_by: [] },
     ]);
+    setHasUnsavedChanges(true);
     setMessage(null);
   }
 
-  async function saveItems() {
+  async function saveItems(): Promise<boolean> {
     setMessage(null);
     const items: ReceiptItemDto[] = (draft ?? []).map((item) => ({
       id: item.id,
@@ -87,24 +93,56 @@ export function RoomScreen({ route, navigation }: Props) {
     );
     if (invalid) {
       setMessage("Проверьте название, цену и количество каждой позиции");
-      return;
+      return false;
     }
 
     setSaving(true);
     try {
       const updated = await splitBillApi.updateItems(
         roomId,
-        ownerParticipantId,
+        ownerToken,
         items
       );
+      setRoom(updated);
       setDraft(toEditable(updated.items));
+      setHasUnsavedChanges(false);
       setMessage("Позиции сохранены");
-      await refresh();
+      return true;
     } catch (saveError) {
       setMessage(toMessage(saveError));
+      return false;
     } finally {
       setSaving(false);
     }
+  }
+
+  function handleNext() {
+    if (!hasUnsavedChanges) {
+      navigation.navigate("Payment", route.params);
+      return;
+    }
+    Alert.alert(
+      "Несохранённые изменения",
+      "Сохранить изменения позиций перед переходом к оплате?",
+      [
+        { text: "Отмена", style: "cancel" },
+        {
+          text: "Не сохранять",
+          style: "destructive",
+          onPress: () => navigation.navigate("Payment", route.params),
+        },
+        {
+          text: "Сохранить и перейти",
+          onPress: () => {
+            void saveItems().then((ok) => {
+              if (ok) {
+                navigation.navigate("Payment", route.params);
+              }
+            });
+          },
+        },
+      ]
+    );
   }
 
   const total = (draft ?? []).reduce((sum, item) => {
@@ -167,7 +205,8 @@ export function RoomScreen({ route, navigation }: Props) {
           </TouchableOpacity>
 
           <TouchableOpacity
-            onPress={() => navigation.navigate("Payment", route.params)}
+            disabled={saving}
+            onPress={handleNext}
             style={styles.nextButton}
           >
             <Text style={styles.nextButtonText}>Далее: оплата и ссылка →</Text>

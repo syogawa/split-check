@@ -154,6 +154,10 @@ class CreateRoomResponse(BaseModel):
         ...,
         description="ID участника-организатора, созданного вместе с комнатой",
     )
+    owner_token: str = Field(
+        ...,
+        description="Секретный токен организатора для управления чеком (передаётся в X-Owner-Token)",
+    )
     share_url: str = Field(
         ...,
         description="Публичная ссылка на гостевую страницу комнаты",
@@ -164,10 +168,9 @@ class CreateRoomResponse(BaseModel):
 class UpdateItemsRequest(BaseModel):
     """Запрос на замену всех позиций чека организатором."""
 
-    owner_participant_id: str = Field(
-        ...,
-        min_length=1,
-        description="ID участника-организатора комнаты",
+    owner_participant_id: str | None = Field(
+        default=None,
+        description="Устаревшее поле; авторизация выполняется по заголовку X-Owner-Token",
     )
     items: list[ReceiptItem] = Field(
         ...,

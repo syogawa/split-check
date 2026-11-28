@@ -186,18 +186,24 @@
       room.participants.forEach((participant) => {
         const button = document.createElement("button");
         button.type = "button";
+        const isOwner = participant.id.startsWith("owner-");
         const isActive = Boolean(guest && guest.participant_id === participant.id);
         button.className = `chip${isActive ? " active" : ""}`;
-        button.textContent = `${participant.name} · ${formatMoney(participant.total_owed)}`;
-        button.addEventListener("click", () => {
-          if (busy) return;
-          guest = { participant_id: participant.id, name: participant.name };
-          if (!setGuest(guest)) {
-            showError(guestError, "Не удалось сохранить участника в браузере.");
-          }
-          updateGuestBanner();
-          renderRoom(currentRoom);
-        });
+        button.textContent = `${participant.name}${isOwner ? " (организатор)" : ""} · ${formatMoney(participant.total_owed)}`;
+        if (isOwner) {
+          button.disabled = true;
+          button.setAttribute("aria-disabled", "true");
+        } else {
+          button.addEventListener("click", () => {
+            if (busy) return;
+            guest = { participant_id: participant.id, name: participant.name };
+            if (!setGuest(guest)) {
+              showError(guestError, "Не удалось сохранить участника в браузере.");
+            }
+            updateGuestBanner();
+            renderRoom(currentRoom);
+          });
+        }
         chipsEl.appendChild(button);
       });
     }

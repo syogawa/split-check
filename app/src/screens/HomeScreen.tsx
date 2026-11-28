@@ -88,6 +88,7 @@ export function HomeScreen({ navigation }: Props) {
       const session: OrganizerSession = {
         roomId: created.room_id,
         ownerParticipantId: created.owner_participant_id,
+        ownerToken: created.owner_token,
         shareUrl: created.share_url,
       };
       await saveSession(session);

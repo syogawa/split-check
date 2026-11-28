@@ -4,11 +4,11 @@
 
 ## Комнаты и участники
 
-- `POST /api/v1/rooms` — создаёт комнату и участника-организатора. Тело: `owner_name`, `payment_details`, необязательный `payment_url` (только `http://` или `https://`, иначе `422`; `javascript:` и другие схемы отклоняются). Ответ `201`: `room_id`, `owner_participant_id`, `share_url` вида `{PUBLIC_BASE_URL}/r/{room_id}`.
-- `GET /api/v1/rooms/{room_id}` — полное состояние комнаты (`RoomState`), включая `payment_url` и список участников.
-- `PUT /api/v1/rooms/{room_id}/items` — заменяет весь список позиций чека. Тело: `owner_participant_id` и `items`. Пересчитывает `total_amount` и доли, сбрасывает `is_paid`, удаляет claim'ы участников, которых нет в комнате. Только организатор (`403` для остальных).
+- `POST /api/v1/rooms` — создаёт комнату и участника-организатора. Тело: `owner_name`, `payment_details`, необязательный `payment_url` (только `http://` или `https://`, иначе `422`; `javascript:` и другие схемы отклоняются). Ответ `201`: `room_id`, `owner_participant_id`, `owner_token`, `share_url` вида `{PUBLIC_BASE_URL}/r/{room_id}`.
+- `GET /api/v1/rooms/{room_id}` — полное состояние комнаты (`RoomState`), включая `payment_url` и список участников (`owner_token` не возвращается).
+- `PUT /api/v1/rooms/{room_id}/items` — заменяет весь список позиций чека. Требует заголовок `X-Owner-Token` (при отсутствии или несовпадении возвращает `403`). Тело: `items` (и необязательный `owner_participant_id`). Пересчитывает `total_amount` и доли, сбрасывает `is_paid`, удаляет claim'ы участников, которых нет в комнате.
 - `POST /api/v1/auth/guest` — сразу создаёт участника в комнате. Тело: `room_id`, `name`. Ответ: `participant_id`, `name`. Это не сессия и не токен: JWT нет.
-- `POST /api/v1/rooms/{room_id}/receipt` — загрузка фото чека, сохранение в `RECEIPTS_DIR`, OCR (`google/gemini-2.5-flash`) напрямую, без очереди. При ошибке распознавания состояние комнаты не меняется, а ответ содержит `detail: {"code": "OCR_FAILED", "message": "...", "retryable": bool}`: `503` для таймаута/сети/429/5xx (можно «Повторить»), `422` для нечитаемого фото или некорректного ответа модели.
+- `POST /api/v1/rooms/{room_id}/receipt` — загрузка фото чека, сохранение в `RECEIPTS_DIR`, OCR (`google/gemini-2.5-flash`) напрямую, без очереди. Требует заголовок `X-Owner-Token` (`403` при отсутствии или несовпадении). При ошибке распознавания состояние комнаты не меняется, а ответ содержит `detail: {"code": "OCR_FAILED", "message": "...", "retryable": bool}`: `503` для таймаута/сети/429/5xx (можно «Повторить»), `422` для нечитаемого фото или некорректного ответа модели.
 - `POST /api/v1/rooms/{room_id}/claim` — выбор/снятие позиции чека участником.
 
 ## Оплата

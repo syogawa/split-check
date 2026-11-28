@@ -3,8 +3,9 @@
 import os
 from pathlib import Path
 
-import psycopg
 import pytest
+
+psycopg = pytest.importorskip("psycopg")
 from alembic import command
 from alembic.config import Config
 from app.schemas import PaymentDetails, ReceiptItem
