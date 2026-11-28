@@ -2,22 +2,41 @@
 
 from fastapi import APIRouter, HTTPException, status
 
-from app.schemas import ClaimItemRequest, CreateRoomRequest, RoomState
-from app.storage import ItemNotFoundError, RoomNotFoundError, storage
+from app.config import settings
+from app.schemas import (
+    ClaimItemRequest,
+    CreateRoomRequest,
+    CreateRoomResponse,
+    RoomState,
+    UpdateItemsRequest,
+)
+from app.storage import (
+    ItemNotFoundError,
+    OwnerOnlyError,
+    RoomNotFoundError,
+    storage,
+)
 
 router = APIRouter(prefix="/rooms", tags=["Rooms"])
 
 
 @router.post(
     "",
-    response_model=RoomState,
+    response_model=CreateRoomResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_room(payload: CreateRoomRequest) -> RoomState:
-    """Создаёт новую комнату для разделения чека."""
-    return storage.create_room(
+async def create_room(payload: CreateRoomRequest) -> CreateRoomResponse:
+    """Создаёт комнату, участника-организатора и публичную ссылку на неё."""
+    room = storage.create_room(
         owner_name=payload.owner_name,
         payment_details=payload.payment_details,
+        payment_url=payload.payment_url,
+    )
+    owner_participant_id = room.participants[0].id
+    return CreateRoomResponse(
+        room_id=room.room_id,
+        owner_participant_id=owner_participant_id,
+        share_url=f"{settings.public_base_url.rstrip('/')}/r/{room.room_id}",
     )
 
 
@@ -31,6 +50,27 @@ async def get_room(room_id: str) -> RoomState:
             detail=f"Room '{room_id}' not found",
         )
     return room
+
+
+@router.put("/{room_id}/items", response_model=RoomState)
+async def update_items(room_id: str, payload: UpdateItemsRequest) -> RoomState:
+    """Заменяет позиции чека: доступно только организатору комнаты."""
+    try:
+        return storage.replace_items(
+            room_id=room_id,
+            owner_participant_id=payload.owner_participant_id,
+            items=payload.items,
+        )
+    except RoomNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except OwnerOnlyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post("/{room_id}/claim", response_model=RoomState)

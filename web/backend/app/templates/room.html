@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Комната $room_id — SplitBill</title>
+  <title>Комната $room_id — FairSplit</title>
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
 <body data-page="room" data-room-id="$room_id">
@@ -11,30 +11,46 @@
     <header class="card hero-card">
       <div class="hero-top">
         <span class="badge">Комната $room_id</span>
-        <span class="pill-muted">Чек на <strong id="total-amount">0.00 ₽</strong></span>
+        <button id="copy-link-btn" class="btn btn-ghost btn-small" type="button">
+          Скопировать ссылку
+        </button>
       </div>
       <h1>Разделение чека</h1>
-      <p class="muted">Организатор: <strong id="owner-name">—</strong></p>
+      <p class="muted small">Организатор: <strong id="owner-name">—</strong></p>
+      <p class="pill-muted">Чек на <strong id="total-amount">0.00 ₽</strong></p>
+      <p class="copy-status" id="copy-status" role="status" aria-live="polite"></p>
     </header>
 
     <section class="card" id="guest-card">
       <div class="section-head">
         <h2>Кто вы?</h2>
-        <span class="muted small" id="guest-status">Выберите имя или добавьте себя</span>
+        <span class="muted small" id="guest-status">Введите имя — участник создастся сразу</span>
       </div>
       <div id="participants-chips" class="chips-wrap"></div>
       <form id="guest-form" class="row">
-        <input id="guest-name-input" type="text" placeholder="Новое имя, например Анна" maxlength="40" />
+        <input
+          id="guest-name-input"
+          type="text"
+          placeholder="Ваше имя, например Анна"
+          maxlength="40"
+          autocomplete="name"
+          required
+        />
         <button id="save-guest-btn" class="btn btn-primary" type="submit">Войти</button>
       </form>
+      <p id="guest-error" class="error-text" role="alert" hidden></p>
+      <p class="muted small">
+        Ваш ID участника сохраняется в этом браузере и не потеряется после перезагрузки.
+      </p>
     </section>
 
     <section class="card">
       <div class="section-head">
         <h2>Позиции чека</h2>
-        <span class="muted small">Нажмите на блюдо, чтобы выбрать</span>
+        <span class="muted small">Нажмите, чтобы выбрать или снять выбор</span>
       </div>
-      <div id="items-list" class="items-list">
+      <p id="room-error" class="error-text" role="alert" hidden></p>
+      <div id="items-list" class="items-list" aria-busy="true">
         <p class="muted">Загрузка позиций...</p>
       </div>
     </section>
@@ -46,7 +62,9 @@
         <span class="muted small">Ваша доля</span>
         <div class="owed-amount" id="my-owed">0.00 ₽</div>
       </div>
-      <a id="go-to-pay-btn" class="btn btn-primary disabled" href="#">Оплатить</a>
+      <a id="go-to-pay-btn" class="btn btn-primary disabled" href="#" aria-disabled="true">
+        Оплатить
+      </a>
     </div>
   </footer>
   <script src="/static/js/room.js"></script>

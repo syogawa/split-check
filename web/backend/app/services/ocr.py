@@ -40,6 +40,19 @@ _MAX_429_RETRIES = 3
 _RETRY_BASE_DELAY_SEC = 0.5
 
 
+class OcrError(Exception):
+    """Ошибка распознавания чека.
+
+    `retryable=True` означает временную неисправность Vision API (таймаут, сеть,
+    429/5xx): пользователю можно предложить «Повторить».
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.message = message
+        self.retryable = retryable
+
+
 def _compress_image(image_bytes: bytes) -> bytes:
     """Нормализует ориентацию, уменьшает до 1400px по длинной стороне и сжимает в JPEG."""
     try:
@@ -68,7 +81,7 @@ def _strip_markdown_fences(raw_text: str) -> str:
 def _extract_raw_items(parsed: Any) -> list[dict[str, Any]]:
     """Извлекает список словарей позиций из распарсенного JSON-ответа."""
     if isinstance(parsed, dict):
-        if "error" in parsed and parsed["error"]:
+        if parsed.get("error"):
             raise ValueError(f"Ошибка распознавания чека: {parsed['error']}")
         if "items" in parsed and isinstance(parsed["items"], list):
             parsed = parsed["items"]
@@ -78,7 +91,7 @@ def _extract_raw_items(parsed: Any) -> list[dict[str, Any]]:
             )
 
     if not isinstance(parsed, list):
-        raise ValueError(
+        raise TypeError(
             "Некорректный формат ответа Vision API: ожидался JSON-массив позиций"
         )
 
@@ -95,7 +108,7 @@ def _build_receipt_items(raw_items: list[Any]) -> list[ReceiptItem]:
     items: list[ReceiptItem] = []
     for index, entry in enumerate(raw_items):
         if not isinstance(entry, dict):
-            raise ValueError(
+            raise TypeError(
                 f"Некорректный элемент #{index + 1} в ответе Vision API: ожидался объект"
             )
 
@@ -105,7 +118,9 @@ def _build_receipt_items(raw_items: list[Any]) -> list[ReceiptItem]:
         try:
             item = ReceiptItem(
                 id=str(uuid.uuid4()),
-                name=str(entry["name"]).strip() if entry.get("name") is not None else "",
+                name=str(entry["name"]).strip()
+                if entry.get("name") is not None
+                else "",
                 price=entry["price"],
                 quantity=quantity,
                 claimed_by=[],
@@ -120,50 +135,39 @@ def _build_receipt_items(raw_items: list[Any]) -> list[ReceiptItem]:
     return items
 
 
-def _fallback_mock_items() -> list[ReceiptItem]:
-    """Возвращает резервный мок-набор позиций при таймауте внешнего Vision API."""
-    return [
-        ReceiptItem(
-            id=str(uuid.uuid4()),
-            name="Позиция чека 1 (резервный режим)",
-            price=450.0,
-            quantity=1.0,
-            claimed_by=[],
-        ),
-        ReceiptItem(
-            id=str(uuid.uuid4()),
-            name="Напиток (резервный режим)",
-            price=250.0,
-            quantity=1.0,
-            claimed_by=[],
-        ),
-    ]
-
-
 async def parse_receipt_image(
     image_bytes: bytes,
     mime_type: str,
 ) -> list[ReceiptItem]:
-    """Распознаёт позиции чека с фотографии через OpenAI-совместимое Vision API.
+    """Распознаёт позиции чека через Vision API напрямую, без очередей и моков.
 
-    Поддерживает ретраи при HTTP 429 и fallback-мок при таймауте внешнего API,
-    чтобы клиент не получал 422 при временной недоступности Vision-модели.
+    При HTTP 429 делает ретраи. Любая неудача заканчивается `OcrError`; в состояние
+    комнаты попадают только реально распознанные позиции.
     """
     if not image_bytes:
-        raise ValueError("Файл изображения пустой")
+        raise OcrError("Файл изображения пустой", retryable=False)
 
     normalized_mime = (mime_type or "").strip().lower()
     if not normalized_mime.startswith("image/"):
-        raise ValueError(
-            f"Неподдерживаемый тип файла '{mime_type}': ожидается изображение (image/*)"
+        raise OcrError(
+            f"Неподдерживаемый тип файла '{mime_type}': ожидается изображение (image/*)",
+            retryable=False,
         )
 
     if not settings.llm_api_key:
-        raise ValueError("Не задан API-ключ для Vision LLM (LLM_API_KEY)")
+        raise OcrError(
+            "Не задан API-ключ для Vision LLM (LLM_API_KEY)", retryable=False
+        )
     if not settings.llm_base_url:
-        raise ValueError("Не задан базовый URL для Vision LLM (LLM_BASE_URL)")
+        raise OcrError(
+            "Не задан базовый URL для Vision LLM (LLM_BASE_URL)", retryable=False
+        )
 
-    compressed_bytes = _compress_image(image_bytes)
+    try:
+        compressed_bytes = _compress_image(image_bytes)
+    except ValueError as exc:
+        raise OcrError(str(exc), retryable=False) from exc
+
     b64_image = base64.b64encode(compressed_bytes).decode("utf-8")
     image_url = f"data:image/jpeg;base64,{b64_image}"
 
@@ -179,7 +183,10 @@ async def parse_receipt_image(
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "Распознай все товарные позиции на этом чеке."},
+                    {
+                        "type": "text",
+                        "text": "Распознай все товарные позиции на этом чеке.",
+                    },
                     {"type": "image_url", "image_url": {"url": image_url}},
                 ],
             },
@@ -205,15 +212,27 @@ async def parse_receipt_image(
                     continue
                 response.raise_for_status()
                 break
-    except httpx.TimeoutException:
-        logger.warning("Vision API timed out; returning fallback mock receipt items")
-        return _fallback_mock_items()
+    except httpx.TimeoutException as exc:
+        logger.warning("Vision API timed out")
+        raise OcrError(
+            "Сервис распознавания не ответил вовремя. Повторите попытку или введите позиции вручную.",
+            retryable=True,
+        ) from exc
     except httpx.HTTPStatusError as exc:
-        raise ValueError(
-            f"Vision API вернул ошибку HTTP {exc.response.status_code}: {exc.response.text}"
+        status_code = exc.response.status_code
+        retryable = status_code == 429 or status_code >= 500
+        raise OcrError(
+            f"Сервис распознавания вернул ошибку HTTP {status_code}. "
+            "Повторите попытку или введите позиции вручную.",
+            retryable=retryable,
         ) from exc
     except httpx.RequestError as exc:
-        raise ValueError(f"Ошибка сети при обращении к Vision API: {exc}") from exc
+        logger.warning("Vision API request failed: %s", exc)
+        raise OcrError(
+            "Не удалось связаться с сервисом распознавания. "
+            "Проверьте соединение и попробуйте снова.",
+            retryable=True,
+        ) from exc
 
     assert response is not None
 
@@ -221,18 +240,26 @@ async def parse_receipt_image(
         data = response.json()
         content = data["choices"][0]["message"]["content"]
     except (ValueError, KeyError, IndexError, TypeError) as exc:
-        raise ValueError("Некорректная структура ответа от Vision API") from exc
+        raise OcrError(
+            "Vision API вернул ответ в неожиданном формате",
+            retryable=False,
+        ) from exc
 
     if not isinstance(content, str) or not content.strip():
-        raise ValueError("Vision API вернул пустой ответ")
+        raise OcrError("Vision API вернул пустой ответ", retryable=False)
 
     cleaned_content = _strip_markdown_fences(content)
     try:
         parsed_json = json.loads(cleaned_content)
     except json.JSONDecodeError as exc:
-        raise ValueError(
-            "Не удалось распарсить ответ Vision API как JSON: возможно, фото нечитаемое или это не чек"
+        raise OcrError(
+            "Не удалось распознать чек: модель вернула некорректный JSON. "
+            "Попробуйте другое фото или введите позиции вручную.",
+            retryable=False,
         ) from exc
 
-    raw_items = _extract_raw_items(parsed_json)
-    return _build_receipt_items(raw_items)
+    try:
+        raw_items = _extract_raw_items(parsed_json)
+        return _build_receipt_items(raw_items)
+    except (ValueError, TypeError) as exc:
+        raise OcrError(str(exc), retryable=False) from exc

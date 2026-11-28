@@ -10,24 +10,39 @@ services:
     environment:
       APP_HOST: "0.0.0.0"
       APP_PORT: "8000"
-      STORAGE_BACKEND: "local"
-      QUEUE_BACKEND: "inline"
+      STORAGE_BACKEND: "postgres"
+      DATABASE_URL: "postgresql+psycopg://fairsplit:fairsplit@postgres:5432/fairsplit"
+      RECEIPTS_DIR: "/data/receipts"
+    volumes:
+      - fairsplit_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 15s
       timeout: 5s
       retries: 3
 
-  minio:
-    image: minio/minio:latest
-    profiles: ["full"]
-    command: server /data --console-address ":9001"
+  postgres:
+    image: postgres:16-alpine
+    # Порт проброшен на хост: run.sh и Alembic подключаются к localhost:5432.
+    # Контейнер backend внутри compose использует имя сервиса 'postgres'.
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: fairsplit
+      POSTGRES_PASSWORD: fairsplit
+      POSTGRES_DB: fairsplit
+    volumes:
+      - fairsplit_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fairsplit -d fairsplit"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
-  redis:
-    image: redis:7-alpine
-    profiles: ["full"]
-    ports:
-      - "6379:6379"
+volumes:
+  fairsplit_data:
+  fairsplit_postgres_data:

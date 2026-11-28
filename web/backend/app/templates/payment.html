@@ -11,21 +11,25 @@
     <header class="card hero-card">
       <div class="hero-top">
         <span class="badge">Комната $room_id</span>
-        <span class="pill-muted" id="pay-status-badge">Ожидает оплаты</span>
       </div>
-      <h1>Оплата по ГОСТ QR</h1>
-      <p class="muted">Участник: <strong id="pay-participant-name">—</strong></p>
+      <h1>Оплата доли по ГОСТ QR</h1>
+      <p class="muted small">Участник: <strong>$participant_name</strong></p>
     </header>
 
     <section class="card qr-card">
       <span class="muted small">Сумма к переводу</span>
-      <div class="owed-amount" id="pay-amount">0.00 ₽</div>
-      <div class="qr-frame">
-        <img id="qr-image" class="qr-image" alt="Платёжный QR-код по ГОСТ Р 56042-2014" />
-      </div>
-      <p class="muted small" id="pay-purpose">Отсканируйте QR-код в приложении банка</p>
+      <div class="owed-amount" id="pay-amount">$amount</div>
+      $payment_block
+      <p class="muted small">
+        Перевод по реквизитам. Оплата не подтверждается автоматически —
+        проверьте перевод в приложении банка.
+      </p>
       <div class="actions-stack">
-        <button id="confirm-pay-btn" class="btn btn-primary btn-block" type="button">Я оплатил</button>
+        $transfer_link
+        <button id="copy-link-btn" class="btn btn-secondary btn-block" type="button">
+          Скопировать ссылку на комнату
+        </button>
+        <p class="copy-status" id="copy-status" role="status" aria-live="polite"></p>
         <a class="btn btn-secondary btn-block" href="/r/$room_id">Назад к чеку</a>
       </div>
     </section>

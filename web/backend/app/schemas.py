@@ -1,6 +1,22 @@
 """Pydantic v2 data contracts for the FairSplit / SplitBill API."""
 
-from pydantic import BaseModel, Field
+from typing import Literal
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, Field, field_validator
+
+_ALLOWED_PAYMENT_URL_SCHEMES = frozenset({"http", "https"})
+
+
+def _validated_payment_url(value: str | None) -> str | None:
+    """Пропускает только http/https URL, отклоняя javascript: и другие схемы."""
+    if value is None:
+        return None
+    candidate = value.strip()
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() not in _ALLOWED_PAYMENT_URL_SCHEMES or not parsed.netloc:
+        raise ValueError("payment_url должен быть корректным http:// или https:// URL")
+    return candidate
 
 
 class PaymentDetails(BaseModel):
@@ -93,6 +109,16 @@ class RoomState(BaseModel):
         ge=0,
         description="Общая сумма чека в рублях",
     )
+    payment_url: str | None = Field(
+        default=None,
+        description="Необязательная ссылка на перевод; если задана, гость может открыть её вместо QR",
+        examples=["https://pay.example.com/transfer/abc123"],
+    )
+
+    @field_validator("payment_url")
+    @classmethod
+    def _check_payment_url(cls, value: str | None) -> str | None:
+        return _validated_payment_url(value)
 
 
 class CreateRoomRequest(BaseModel):
@@ -108,6 +134,45 @@ class CreateRoomRequest(BaseModel):
         ...,
         description="Реквизиты для приёма переводов от участников",
     )
+    payment_url: str | None = Field(
+        default=None,
+        description="Необязательная ссылка на перевод для гостей комнаты",
+        examples=["https://pay.example.com/transfer/abc123"],
+    )
+
+    @field_validator("payment_url")
+    @classmethod
+    def _check_payment_url(cls, value: str | None) -> str | None:
+        return _validated_payment_url(value)
+
+
+class CreateRoomResponse(BaseModel):
+    """Ответ на создание комнаты с организатором и гостевой ссылкой."""
+
+    room_id: str = Field(..., description="Код созданной комнаты")
+    owner_participant_id: str = Field(
+        ...,
+        description="ID участника-организатора, созданного вместе с комнатой",
+    )
+    share_url: str = Field(
+        ...,
+        description="Публичная ссылка на гостевую страницу комнаты",
+        examples=["https://fairsplit.example/r/ABC234"],
+    )
+
+
+class UpdateItemsRequest(BaseModel):
+    """Запрос на замену всех позиций чека организатором."""
+
+    owner_participant_id: str = Field(
+        ...,
+        min_length=1,
+        description="ID участника-организатора комнаты",
+    )
+    items: list[ReceiptItem] = Field(
+        ...,
+        description="Полный список позиций чека, который заменяет текущий",
+    )
 
 
 class ClaimItemRequest(BaseModel):
@@ -122,12 +187,9 @@ class ClaimItemRequest(BaseModel):
 
 
 class PaymentQRResponse(BaseModel):
-    """Ответ с рассчитанной суммой долга и платёжным QR-кодом по ГОСТ Р 56042-2014."""
+    """Данные для оплаты долга: сумма, ГОСТ-QR и необязательная ссылка на перевод."""
 
-    room_id: str = Field(..., description="ID комнаты")
-    participant_id: str = Field(..., description="ID участника")
-    participant_name: str = Field(..., description="Имя участника")
-    amount: float = Field(..., ge=0, description="Итоговая сумма к оплате в рублях")
+    total_owed: float = Field(..., ge=0, description="Итоговая сумма долга в рублях")
     gost_payload: str = Field(
         ...,
         description="Сформированная платёжная строка формата ST00012|...",
@@ -136,19 +198,10 @@ class PaymentQRResponse(BaseModel):
         ...,
         description="PNG-изображение QR-кода, закодированное в base64",
     )
-    is_paid: bool = Field(
-        default=False,
-        description="Текущий статус оплаты участника",
+    payment_url: str | None = Field(
+        default=None,
+        description="Ссылка на перевод, если организатор её задал",
     )
-
-
-class ConfirmPaymentResponse(BaseModel):
-    """Ответ после подтверждения оплаты участником."""
-
-    room_id: str = Field(..., description="ID комнаты")
-    participant_id: str = Field(..., description="ID участника")
-    is_paid: bool = Field(..., description="Обновлённый статус оплаты")
-    message: str = Field(..., description="Текстовое подтверждение операции")
 
 
 class HealthResponse(BaseModel):
@@ -158,22 +211,28 @@ class HealthResponse(BaseModel):
     service: str = Field(default="FairSplit", description="Название сервиса")
 
 
-class GuestAuthRequest(BaseModel):
-    """Запрос на получение гостевой сессии."""
+class OcrErrorDetail(BaseModel):
+    """Структурированная ошибка распознавания чека в теле `detail` ответа."""
 
+    code: Literal["OCR_FAILED"] = "OCR_FAILED"
+    message: str = Field(..., description="Понятное пользователю объяснение ошибки")
+    retryable: bool = Field(
+        default=False,
+        description="Можно ли повторить загрузку того же фото",
+    )
+
+
+class GuestAuthRequest(BaseModel):
+    """Запрос на создание гостевого участника в комнате."""
+
+    room_id: str = Field(
+        ..., min_length=1, description="Код комнаты, в которую входит гость"
+    )
     name: str = Field(..., min_length=1, description="Отображаемое имя пользователя")
 
 
 class GuestAuthResponse(BaseModel):
-    """Ответ с гостевым идентификатором участника."""
+    """Ответ с созданным участником комнаты."""
 
-    participant_id: str = Field(..., description="Сгенерированный ID участника")
+    participant_id: str = Field(..., description="ID созданного участника")
     name: str = Field(..., description="Отображаемое имя")
-
-
-class PaymentWebhookPayload(BaseModel):
-    """Входящий webhook от платёжного провайдера."""
-
-    room_id: str = Field(..., min_length=1, description="Код комнаты")
-    participant_id: str = Field(..., min_length=1, description="ID участника")
-    status: str = Field(default="paid", description="Статус платежа")

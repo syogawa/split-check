@@ -1,19 +1,18 @@
 """Integration tests for the SplitBill (FairSplit) backend API v1 and guest web."""
 
 import base64
-from decimal import Decimal
 import io
 import json
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from fastapi.testclient import TestClient
 import httpx
-from PIL import Image
 import pytest
-
 from app.config import settings
 from app.main import app, storage
 from app.services.ocr import _compress_image
+from fastapi.testclient import TestClient
+from PIL import Image
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +23,7 @@ def _reset_storage_and_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "llm_base_url", "https://api.example.com/v1")
     monkeypatch.setattr(settings, "llm_model", "google/gemini-2.5-flash")
     monkeypatch.setattr(settings, "storage_backend", "local")
-    monkeypatch.setattr(settings, "queue_backend", "inline")
+    monkeypatch.setattr(settings, "public_base_url", "https://fairsplit.example")
 
 
 @pytest.fixture()
@@ -55,14 +54,14 @@ def _make_test_image_bytes(
     return buf.getvalue()
 
 
-def _create_test_room(client: TestClient) -> dict:
-    response = client.post(
-        "/api/v1/rooms",
-        json={
-            "owner_name": "Алексей",
-            "payment_details": SAMPLE_PAYMENT_DETAILS,
-        },
-    )
+def _create_test_room(client: TestClient, *, payment_url: str | None = None) -> dict:
+    payload = {
+        "owner_name": "Алексей",
+        "payment_details": SAMPLE_PAYMENT_DETAILS,
+    }
+    if payment_url is not None:
+        payload["payment_url"] = payment_url
+    response = client.post("/api/v1/rooms", json=payload)
     assert response.status_code == 201
     return response.json()
 
@@ -84,20 +83,26 @@ def _mock_httpx_post(llm_content: str) -> AsyncMock:
     return AsyncMock(return_value=mock_response)
 
 
-def test_create_room_and_verify_details(client: TestClient) -> None:
-    """Создание комнаты и проверка сохранённых реквизитов."""
+def test_create_room_returns_owner_and_share_url(client: TestClient) -> None:
+    """Создание комнаты возвращает organizer ID и публичную ссылку, а не полный RoomState."""
     created = _create_test_room(client)
 
+    assert set(created) == {"room_id", "owner_participant_id", "share_url"}
     assert len(created["room_id"]) == 6
-    assert created["owner_name"] == "Алексей"
-    assert created["payment_details"] == SAMPLE_PAYMENT_DETAILS
-    assert created["items"] == []
-    assert created["participants"] == []
-    assert created["total_amount"] == 0.0
+    assert created["owner_participant_id"].startswith("owner-")
+    assert created["share_url"] == f"https://fairsplit.example/r/{created['room_id']}"
 
     get_resp = client.get(f"/api/v1/rooms/{created['room_id']}")
     assert get_resp.status_code == 200
-    assert get_resp.json() == created
+    room = get_resp.json()
+    assert room["owner_name"] == "Алексей"
+    assert room["payment_details"] == SAMPLE_PAYMENT_DETAILS
+    assert room["items"] == []
+    assert room["total_amount"] == 0.0
+    assert room["payment_url"] is None
+    assert len(room["participants"]) == 1
+    assert room["participants"][0]["id"] == created["owner_participant_id"]
+    assert room["participants"][0]["name"] == "Алексей"
 
     not_found_resp = client.get("/api/v1/rooms/NOPE99")
     assert not_found_resp.status_code == 404
@@ -174,8 +179,33 @@ def test_upload_receipt_retries_on_429(client: TestClient) -> None:
     assert response.json()["items"][0]["name"] == "Паста"
 
 
-def test_upload_receipt_timeout_uses_fallback_mock(client: TestClient) -> None:
-    """При таймауте Vision API возвращается fallback-мок (200 вместо 422)."""
+def test_upload_receipt_ocr_success_returns_only_real_items(client: TestClient) -> None:
+    """Успешный OCR возвращает только позиции, распознанные моделью."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+    llm_items = [{"name": "Сырники", "price": 320.0, "quantity": 2}]
+    llm_content = json.dumps(llm_items, ensure_ascii=False)
+
+    with patch(
+        "app.services.ocr.httpx.AsyncClient.post",
+        new=_mock_httpx_post(llm_content),
+    ):
+        response = client.post(
+            f"/api/v1/rooms/{room_id}/receipt",
+            files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [item["name"] for item in data["items"]] == ["Сырники"]
+    assert data["total_amount"] == 640.0
+    assert "резервный режим" not in response.text
+
+
+def test_upload_receipt_ocr_timeout_returns_structured_error(
+    client: TestClient,
+) -> None:
+    """Таймаут OCR: 503 + OCR_FAILED, мок-позиции не попадают в комнату."""
     room = _create_test_room(client)
     room_id = room["room_id"]
 
@@ -188,10 +218,64 @@ def test_upload_receipt_timeout_uses_fallback_mock(client: TestClient) -> None:
             files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
         )
 
-    assert response.status_code == 200
-    data = response.json()
-    assert len(data["items"]) >= 1
-    assert data["total_amount"] > 0
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail["code"] == "OCR_FAILED"
+    assert detail["retryable"] is True
+    assert "не ответил вовремя" in detail["message"]
+    assert "резервный режим" not in response.text
+
+    room_data = client.get(f"/api/v1/rooms/{room_id}").json()
+    assert room_data["items"] == []
+    assert room_data["total_amount"] == 0.0
+
+
+def test_manual_items_after_ocr_failure(client: TestClient) -> None:
+    """После ошибки OCR организатор создаёт обычные позиции через PUT /items."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+
+    with patch(
+        "app.services.ocr.httpx.AsyncClient.post",
+        new=AsyncMock(side_effect=httpx.ReadTimeout("timeout")),
+    ):
+        failed = client.post(
+            f"/api/v1/rooms/{room_id}/receipt",
+            files={"file": ("receipt.jpg", _make_test_image_bytes(), "image/jpeg")},
+        )
+    assert failed.status_code == 503
+    assert client.get(f"/api/v1/rooms/{room_id}").json()["items"] == []
+
+    put_items = client.put(
+        f"/api/v1/rooms/{room_id}/items",
+        json={
+            "owner_participant_id": room["owner_participant_id"],
+            "items": [
+                {
+                    "id": "manual-1",
+                    "name": "Паста",
+                    "price": 400.0,
+                    "quantity": 1,
+                    "claimed_by": [],
+                },
+                {
+                    "id": "manual-2",
+                    "name": "Чай",
+                    "price": 50.0,
+                    "quantity": 2,
+                    "claimed_by": [],
+                },
+            ],
+        },
+    )
+    assert put_items.status_code == 200
+    saved = put_items.json()
+    assert [item["name"] for item in saved["items"]] == ["Паста", "Чай"]
+    assert saved["total_amount"] == 500.0
+
+    guest_state = client.get(f"/api/v1/rooms/{room_id}").json()
+    assert [item["name"] for item in guest_state["items"]] == ["Паста", "Чай"]
+    assert "резервный режим" not in client.get(f"/r/{room_id}").text
 
 
 def test_upload_receipt_handles_invalid_llm_json(client: TestClient) -> None:
@@ -215,7 +299,10 @@ def test_upload_receipt_handles_invalid_llm_json(client: TestClient) -> None:
         )
 
     assert response.status_code == 422
-    assert "detail" in response.json()
+    detail = response.json()["detail"]
+    assert detail["code"] == "OCR_FAILED"
+    assert detail["retryable"] is False
+    assert detail["message"]
 
 
 def test_split_item_among_three_participants_preserves_kopecks(
@@ -260,13 +347,17 @@ def test_split_item_among_three_participants_preserves_kopecks(
     room_data = room_resp.json()
 
     assert room_data["items"][0]["claimed_by"] == ["p1", "p2", "p3"]
-    owed_amounts = [Decimal(str(p["total_owed"])) for p in room_data["participants"]]
+    owed_amounts = [
+        Decimal(str(p["total_owed"]))
+        for p in room_data["participants"]
+        if p["id"] in {"p1", "p2", "p3"}
+    ]
     assert owed_amounts == [Decimal("33.34"), Decimal("33.33"), Decimal("33.33")]
     assert sum(owed_amounts) == Decimal("100.00")
 
 
-def test_generate_gost_qr_and_confirm_payment(client: TestClient) -> None:
-    """Генерация ГОСТ QR-кода: валидный base64 PNG, имя участника в Purpose и строка ST00012|..."""
+def test_generate_gost_qr_payment_data(client: TestClient) -> None:
+    """Данные для оплаты: сумма долга, строка ST00012|... и валидный base64 PNG."""
     room = _create_test_room(client)
     room_id = room["room_id"]
 
@@ -298,11 +389,14 @@ def test_generate_gost_qr_and_confirm_payment(client: TestClient) -> None:
     assert qr_resp.status_code == 200
     qr_data = qr_resp.json()
 
-    assert qr_data["room_id"] == room_id
-    assert qr_data["participant_id"] == "p1"
-    assert qr_data["participant_name"] == "Дмитрий"
-    assert qr_data["amount"] == 1250.5
-    assert qr_data["is_paid"] is False
+    assert set(qr_data) == {
+        "total_owed",
+        "gost_payload",
+        "qr_code_base64",
+        "payment_url",
+    }
+    assert qr_data["total_owed"] == 1250.5
+    assert qr_data["payment_url"] is None
 
     gost_payload = qr_data["gost_payload"]
     assert gost_payload.startswith("ST00012|")
@@ -321,10 +415,6 @@ def test_generate_gost_qr_and_confirm_payment(client: TestClient) -> None:
     with Image.open(io.BytesIO(png_bytes)) as img:
         assert img.format == "PNG"
         assert img.width > 0 and img.height > 0
-
-    confirm_resp = client.post(f"/api/v1/rooms/{room_id}/pay/p1/confirm")
-    assert confirm_resp.status_code == 200
-    assert confirm_resp.json()["is_paid"] is True
 
 
 def test_room_lookup_and_claim_normalize_room_id(client: TestClient) -> None:
@@ -394,12 +484,11 @@ def test_is_paid_resets_when_participant_changes_claim(client: TestClient) -> No
             "participant_name": "Олег",
         },
     )
-    confirm_resp = client.post(f"/api/v1/rooms/{room_id}/pay/p1/confirm")
-    assert confirm_resp.status_code == 200
-    assert confirm_resp.json()["is_paid"] is True
+    storage.mark_paid(room_id, "p1")
 
     room_after_confirm = client.get(f"/api/v1/rooms/{room_id}").json()
-    assert room_after_confirm["participants"][0]["is_paid"] is True
+    marked = next(p for p in room_after_confirm["participants"] if p["id"] == "p1")
+    assert marked["is_paid"] is True
 
     claim_second = client.post(
         f"/api/v1/rooms/{room_id}/claim",
@@ -410,14 +499,18 @@ def test_is_paid_resets_when_participant_changes_claim(client: TestClient) -> No
         },
     )
     assert claim_second.status_code == 200
-    participant_state = claim_second.json()["participants"][0]
+    participant_state = next(
+        p for p in claim_second.json()["participants"] if p["id"] == "p1"
+    )
     assert participant_state["total_owed"] == 700.0
     assert participant_state["is_paid"] is False
 
 
 def test_compress_image_resizes_large_image_to_1400px(client: TestClient) -> None:
     """Большая картинка (2500x2500) сжимается в ocr.py до <= 1400px в JPEG."""
-    large_png_bytes = _make_test_image_bytes(width=2500, height=2500, image_format="PNG")
+    large_png_bytes = _make_test_image_bytes(
+        width=2500, height=2500, image_format="PNG"
+    )
     compressed_bytes = _compress_image(large_png_bytes)
 
     with Image.open(io.BytesIO(compressed_bytes)) as compressed_img:
@@ -428,7 +521,9 @@ def test_compress_image_resizes_large_image_to_1400px(client: TestClient) -> Non
     room = _create_test_room(client)
     room_id = room["room_id"]
     mock_post = _mock_httpx_post(
-        json.dumps([{"name": "Салат", "price": 350.0, "quantity": 1}], ensure_ascii=False)
+        json.dumps(
+            [{"name": "Салат", "price": 350.0, "quantity": 1}], ensure_ascii=False
+        )
     )
 
     with patch("app.services.ocr.httpx.AsyncClient.post", new=mock_post):
@@ -446,8 +541,8 @@ def test_compress_image_resizes_large_image_to_1400px(client: TestClient) -> Non
         assert max(sent_img.size) <= 1400
 
 
-def test_guest_web_pages_and_auth_and_webhook(client: TestClient) -> None:
-    """Проверка гостевых HTML-страниц, /api/v1/auth/guest и /api/v1/webhooks/payment."""
+def test_guest_web_pages_and_immediate_guest_creation(client: TestClient) -> None:
+    """Гость создаётся в комнате сразу, а гостевые страницы остаются доступны."""
     room = _create_test_room(client)
     room_id = room["room_id"]
 
@@ -458,6 +553,366 @@ def test_guest_web_pages_and_auth_and_webhook(client: TestClient) -> None:
     assert client.get("/static/css/style.css").status_code == 200
     assert client.get("/static/js/room.js").status_code == 200
 
-    guest_resp = client.post("/api/v1/auth/guest", json={"name": "Мария"})
+    guest_resp = client.post(
+        "/api/v1/auth/guest",
+        json={"room_id": room_id, "name": "Мария"},
+    )
     assert guest_resp.status_code == 200
-    assert guest_resp.json()["participant_id"].startswith("guest-")
+    guest = guest_resp.json()
+    assert guest["participant_id"].startswith("guest-")
+    assert guest["name"] == "Мария"
+
+    room_data = client.get(f"/api/v1/rooms/{room_id}").json()
+    assert any(
+        participant["id"] == guest["participant_id"] and participant["name"] == "Мария"
+        for participant in room_data["participants"]
+    )
+
+    unknown_room = client.post(
+        "/api/v1/auth/guest",
+        json={"room_id": "NOPE99", "name": "Мария"},
+    )
+    assert unknown_room.status_code == 404
+
+
+def test_removed_payment_confirmation_endpoints_return_404(client: TestClient) -> None:
+    """Webhook и ручное подтверждение оплаты выключены в MVP."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+
+    webhook_resp = client.post(
+        "/api/v1/webhooks/payment",
+        json={
+            "room_id": room_id,
+            "participant_id": "p1",
+            "status": "paid",
+        },
+    )
+    assert webhook_resp.status_code == 404
+
+    confirm_resp = client.post(f"/api/v1/rooms/{room_id}/pay/p1/confirm")
+    assert confirm_resp.status_code == 404
+
+
+def test_owner_edits_items_recalculates_totals_and_drops_bad_claims(
+    client: TestClient,
+) -> None:
+    """PUT /items заменяет чек, пересчитывает доли и убирает claim'ы несуществующих гостей."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+    owner_id = room["owner_participant_id"]
+
+    guest_resp = client.post(
+        "/api/v1/auth/guest",
+        json={"room_id": room_id, "name": "Мария"},
+    )
+    guest_id = guest_resp.json()["participant_id"]
+
+    items = [
+        {
+            "id": "i1",
+            "name": "Пицца",
+            "price": 300.0,
+            "quantity": 2,
+            "claimed_by": [guest_id, "ghost-participant"],
+        },
+        {"id": "i2", "name": "Чай", "price": 50.0, "quantity": 1, "claimed_by": []},
+    ]
+    resp = client.put(
+        f"/api/v1/rooms/{room_id}/items",
+        json={"owner_participant_id": owner_id, "items": items},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total_amount"] == 650.0
+    assert data["items"][0]["claimed_by"] == [guest_id]
+
+    participants = {p["id"]: p for p in data["participants"]}
+    assert participants[guest_id]["total_owed"] == 600.0
+    assert participants[owner_id]["total_owed"] == 0.0
+
+    claim_resp = client.post(
+        f"/api/v1/rooms/{room_id}/claim",
+        json={"item_id": "i2", "participant_id": guest_id},
+    )
+    assert claim_resp.status_code == 200
+    guest_after_claim = next(
+        p for p in claim_resp.json()["participants"] if p["id"] == guest_id
+    )
+    assert guest_after_claim["total_owed"] == 650.0
+
+    forbidden = client.put(
+        f"/api/v1/rooms/{room_id}/items",
+        json={"owner_participant_id": guest_id, "items": items},
+    )
+    assert forbidden.status_code == 403
+
+    missing_room = client.put(
+        "/api/v1/rooms/NOPE99/items",
+        json={"owner_participant_id": owner_id, "items": items},
+    )
+    assert missing_room.status_code == 404
+
+
+def test_payment_url_is_returned_when_configured(client: TestClient) -> None:
+    """Ссылка на перевод попадает в комнату и в данные для оплаты гостя."""
+    payment_url = "https://pay.example.com/transfer/abc123"
+    room = _create_test_room(client, payment_url=payment_url)
+    room_id = room["room_id"]
+    owner_id = room["owner_participant_id"]
+
+    assert client.get(f"/api/v1/rooms/{room_id}").json()["payment_url"] == payment_url
+
+    resp = client.put(
+        f"/api/v1/rooms/{room_id}/items",
+        json={
+            "owner_participant_id": owner_id,
+            "items": [
+                {
+                    "id": "i1",
+                    "name": "Кофе",
+                    "price": 100.0,
+                    "quantity": 1,
+                    "claimed_by": [owner_id],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200
+
+    payment_resp = client.get(f"/api/v1/rooms/{room_id}/pay/{owner_id}")
+    assert payment_resp.status_code == 200
+    payment = payment_resp.json()
+    assert payment["total_owed"] == 100.0
+    assert payment["payment_url"] == payment_url
+    assert payment["gost_payload"].startswith("ST00012|")
+    assert payment["qr_code_base64"]
+
+
+def _give_owner_debt(client: TestClient, room: dict, amount: float) -> None:
+    """Начисляет долг организатору через PUT /items, чтобы страница оплаты была непустой."""
+    owner_id = room["owner_participant_id"]
+    resp = client.put(
+        f"/api/v1/rooms/{room['room_id']}/items",
+        json={
+            "owner_participant_id": owner_id,
+            "items": [
+                {
+                    "id": "i1",
+                    "name": "Кофе",
+                    "price": amount,
+                    "quantity": 1,
+                    "claimed_by": [owner_id],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200
+
+
+def test_payment_page_shows_amount_qr_and_transfer_link(client: TestClient) -> None:
+    """Страница оплаты показывает сумму, ГОСТ-QR и кнопку перевода по валидной ссылке."""
+    payment_url = "https://pay.example.com/transfer/abc123"
+    room = _create_test_room(client, payment_url=payment_url)
+    _give_owner_debt(client, room, 150.0)
+
+    page = client.get(f"/r/{room['room_id']}/pay/{room['owner_participant_id']}")
+    assert page.status_code == 200
+    html = page.text
+    assert "150.00 ₽" in html
+    assert "data:image/png;base64," in html
+    assert 'alt="Платёжный QR-код по ГОСТ Р 56042-2014"' in html
+    assert "Открыть ссылку на перевод" in html
+    assert f'href="{payment_url}"' in html
+    assert "Перевод по реквизитам. Оплата не подтверждается автоматически" in html
+    assert "Я оплатил" not in html
+    assert "Оплачено" not in html
+    assert "/confirm" not in html
+
+
+def test_payment_page_hides_transfer_link_without_payment_url(
+    client: TestClient,
+) -> None:
+    """Без payment_url страница показывает только QR и реквизиты."""
+    room = _create_test_room(client)
+    _give_owner_debt(client, room, 100.0)
+
+    page = client.get(f"/r/{room['room_id']}/pay/{room['owner_participant_id']}")
+    assert page.status_code == 200
+    assert "data:image/png;base64," in page.text
+    assert "Открыть ссылку на перевод" not in page.text
+    assert "Перевод по реквизитам. Оплата не подтверждается автоматически" in page.text
+
+
+def test_payment_page_without_debt_shows_message_instead_of_qr(
+    client: TestClient,
+) -> None:
+    """При total_owed <= 0 показывается сообщение, а не пустой QR."""
+    room = _create_test_room(client, payment_url="https://pay.example.com/transfer")
+    room_id = room["room_id"]
+
+    page = client.get(f"/r/{room_id}/pay/{room['owner_participant_id']}")
+    assert page.status_code == 200
+    assert "Сумма долга равна 0 ₽" in page.text
+    assert "data:image/png;base64," not in page.text
+    assert "Открыть ссылку на перевод" not in page.text
+
+    unknown = client.get(f"/r/{room_id}/pay/p1")
+    assert unknown.status_code == 200
+    assert "Сумма долга равна 0 ₽" in unknown.text
+    assert "data:image/png;base64," not in unknown.text
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "ftp://pay.example.com/transfer",
+        "pay.example.com/transfer",
+        "http://",
+        "//pay.example.com/transfer",
+    ],
+)
+def test_create_room_rejects_unsafe_payment_url(
+    client: TestClient, bad_url: str
+) -> None:
+    """payment_url принимает только http/https и не принимает произвольные схемы."""
+    response = client.post(
+        "/api/v1/rooms",
+        json={
+            "owner_name": "Алексей",
+            "payment_details": SAMPLE_PAYMENT_DETAILS,
+            "payment_url": bad_url,
+        },
+    )
+    assert response.status_code == 422
+    assert "payment_url" in response.json()["detail"][0]["loc"]
+
+
+def test_confirm_and_webhook_are_not_exposed(client: TestClient) -> None:
+    """Подтверждение оплаты и webhook недоступны и в API, и в гостевом JS."""
+    room = _create_test_room(client)
+    room_id = room["room_id"]
+
+    confirm_resp = client.post(f"/api/v1/rooms/{room_id}/pay/p1/confirm")
+    assert confirm_resp.status_code == 404
+
+    webhook_resp = client.post(
+        "/api/v1/webhooks/payment",
+        json={"room_id": room_id, "participant_id": "p1", "status": "paid"},
+    )
+    assert webhook_resp.status_code == 404
+
+    js = client.get("/static/js/room.js").text
+    assert "/confirm" not in js
+    assert "Я оплатил" not in js
+
+
+def test_guest_flow_login_claim_reload_and_persist_selection(
+    client: TestClient,
+) -> None:
+    """Гость входит через /auth/guest, выбирает позицию и видит её после перезагрузки."""
+    room = _create_test_room(client, payment_url="https://pay.example.com/transfer")
+    room_id = room["room_id"]
+    owner_id = room["owner_participant_id"]
+
+    put_items = client.put(
+        f"/api/v1/rooms/{room_id}/items",
+        json={
+            "owner_participant_id": owner_id,
+            "items": [
+                {
+                    "id": "g1",
+                    "name": "Пицца",
+                    "price": 500.0,
+                    "quantity": 1,
+                    "claimed_by": [],
+                },
+                {
+                    "id": "g2",
+                    "name": "Лимонад",
+                    "price": 100.0,
+                    "quantity": 2,
+                    "claimed_by": [],
+                },
+            ],
+        },
+    )
+    assert put_items.status_code == 200
+
+    room_page = client.get(f"/r/{room_id}")
+    assert room_page.status_code == 200
+    assert "Скопировать ссылку" in room_page.text
+
+    js = client.get("/static/js/room.js").text
+    assert "room_id: roomId" in js
+    assert "localStorage.setItem(STORAGE_KEY" in js
+
+    # Старый JS отправлял только name — backend обязан получить room_id.
+    missing_room = client.post("/api/v1/auth/guest", json={"name": "Анна"})
+    assert missing_room.status_code == 422
+
+    login = client.post(
+        "/api/v1/auth/guest",
+        json={"room_id": room_id, "name": "Анна"},
+    )
+    assert login.status_code == 200
+    guest = login.json()
+    assert guest["name"] == "Анна"
+    guest_id = guest["participant_id"]
+    assert guest_id.startswith("guest-")
+
+    claim = client.post(
+        f"/api/v1/rooms/{room_id}/claim",
+        json={
+            "item_id": "g1",
+            "participant_id": guest_id,
+            "participant_name": guest["name"],
+        },
+    )
+    assert claim.status_code == 200
+    claimed_state = claim.json()
+    assert claimed_state["items"][0]["claimed_by"] == [guest_id]
+    anna = next(p for p in claimed_state["participants"] if p["id"] == guest_id)
+    assert anna["total_owed"] == 500.0
+
+    # Перезагрузка страницы: JS заново читает комнату, выбор остаётся на сервере.
+    reloaded = client.get(f"/api/v1/rooms/{room_id}")
+    assert reloaded.status_code == 200
+    restored_state = reloaded.json()
+    assert restored_state["items"][0]["claimed_by"] == [guest_id]
+    restored_anna = next(
+        p for p in restored_state["participants"] if p["id"] == guest_id
+    )
+    assert restored_anna["total_owed"] == 500.0
+
+    # Второй гость видит позицию уже разобранной и присоединяется к ней.
+    second_login = client.post(
+        "/api/v1/auth/guest",
+        json={"room_id": room_id, "name": "Борис"},
+    )
+    assert second_login.status_code == 200
+    second_id = second_login.json()["participant_id"]
+    shared = client.post(
+        f"/api/v1/rooms/{room_id}/claim",
+        json={"item_id": "g1", "participant_id": second_id},
+    )
+    assert shared.status_code == 200
+    shared_state = shared.json()
+    assert shared_state["items"][0]["claimed_by"] == [guest_id, second_id]
+    for participant_id in (guest_id, second_id):
+        owed = next(
+            p["total_owed"]
+            for p in shared_state["participants"]
+            if p["id"] == participant_id
+        )
+        assert owed == 250.0
+
+    payment_page = client.get(f"/r/{room_id}/pay/{guest_id}")
+    assert payment_page.status_code == 200
+    assert "250.00 ₽" in payment_page.text
+    assert "data:image/png;base64," in payment_page.text
+    assert "Открыть ссылку на перевод" in payment_page.text
+    assert "Скопировать ссылку" in payment_page.text
+    assert "Я оплатил" not in payment_page.text

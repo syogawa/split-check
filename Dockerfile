@@ -10,6 +10,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY web/backend/app ./app
 COPY web/backend/scripts ./scripts
+COPY web/backend/alembic ./alembic
+COPY web/backend/alembic.ini ./alembic.ini
 
 EXPOSE 8000
 

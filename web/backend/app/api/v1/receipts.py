@@ -1,11 +1,12 @@
 """Receipt upload and OCR parsing endpoints."""
 
+from typing import Annotated
+
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 
-from app.schemas import RoomState
-from app.services.ocr import parse_receipt_image
-from app.services.redis import redis_queue
-from app.services.s3 import s3_storage
+from app.schemas import OcrErrorDetail, RoomState
+from app.services.local_storage import receipt_storage
+from app.services.ocr import OcrError, parse_receipt_image
 from app.storage import RoomNotFoundError, storage
 
 router = APIRouter(prefix="/rooms", tags=["Receipts"])
@@ -14,9 +15,9 @@ router = APIRouter(prefix="/rooms", tags=["Receipts"])
 @router.post("/{room_id}/receipt", response_model=RoomState)
 async def upload_receipt(
     room_id: str,
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
 ) -> RoomState:
-    """Загружает фото чека, сохраняет в S3/local, распознаёт через OCR и обновляет комнату."""
+    """Сохраняет фото чека на диск, распознаёт через OCR и обновляет комнату."""
     room = storage.get_room(room_id)
     if room is None:
         raise HTTPException(
@@ -38,20 +39,36 @@ async def upload_receipt(
             detail="Uploaded file is empty",
         )
 
-    s3_storage.upload_bytes(f"receipts/{room.room_id}/{file.filename or 'receipt.jpg'}", image_bytes)
+    receipt_storage.upload_bytes(
+        f"receipts/{room.room_id}/{file.filename or 'receipt.jpg'}",
+        image_bytes,
+    )
 
     try:
-        items = await redis_queue.enqueue(
-            parse_receipt_image,
+        items = await parse_receipt_image(
             image_bytes=image_bytes,
             mime_type=mime_type,
         )
-        return storage.save_items(room_id=room.room_id, items=items)
+    except OcrError as exc:
+        detail = OcrErrorDetail(message=exc.message, retryable=exc.retryable)
+        status_code = (
+            status.HTTP_503_SERVICE_UNAVAILABLE
+            if exc.retryable
+            else status.HTTP_422_UNPROCESSABLE_ENTITY
+        )
+        raise HTTPException(
+            status_code=status_code, detail=detail.model_dump()
+        ) from exc
     except ValueError as exc:
+        # Оставлено для неожиданных ошибок валидации изображения вне OcrError.
+        detail = OcrErrorDetail(message=str(exc), retryable=False)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
+            detail=detail.model_dump(),
         ) from exc
+
+    try:
+        return storage.save_items(room_id=room.room_id, items=items)
     except RoomNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

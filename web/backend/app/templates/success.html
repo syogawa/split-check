@@ -3,15 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Оплата подтверждена — SplitBill</title>
+  <title>Перевод по реквизитам — SplitBill</title>
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
 <body>
   <main class="container">
     <section class="card center-card">
-      <div class="status-icon ok">✓</div>
-      <h1>Оплата подтверждена</h1>
-      <p class="muted">Спасибо! Ваша доля в комнате <strong>$room_id</strong> отмечена как оплаченная.</p>
+      <div class="section-head">
+        <h1>Перевод по реквизитам</h1>
+      </div>
+      <p class="muted">Backend не получает подтверждения о поступлении денег. Проверьте перевод в приложении банка.</p>
       <a class="btn btn-primary btn-block" href="/r/$room_id">Вернуться в комнату</a>
     </section>
   </main>
