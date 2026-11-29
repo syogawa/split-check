@@ -11,6 +11,7 @@ from app.schemas import (
     CreateRoomResponse,
     RoomState,
     UpdateItemsRequest,
+    UpdatePaymentRequest,
 )
 from app.storage import (
     ItemNotFoundError,
@@ -69,6 +70,32 @@ def update_items(
             room_id=room_id,
             owner_token=x_owner_token,
             items=payload.items,
+        )
+    except RoomNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except OwnerOnlyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+
+@router.put("/{room_id}/payment", response_model=RoomState)
+def update_payment_details(
+    room_id: str,
+    payload: UpdatePaymentRequest,
+    x_owner_token: Annotated[str | None, Header(alias="X-Owner-Token")] = None,
+) -> RoomState:
+    """Обновляет реквизиты оплаты (ссылку и/или ГОСТ-реквизиты): доступно только организатору."""
+    try:
+        return storage.update_payment(
+            room_id=room_id,
+            owner_token=x_owner_token,
+            payment_details=payload.payment_details,
+            payment_url=payload.payment_url,
         )
     except RoomNotFoundError as exc:
         raise HTTPException(

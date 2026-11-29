@@ -16,6 +16,7 @@ from scripts.seed_demo import seed_demo_room
 from app.api.v1 import api_v1_router
 from app.schemas import HealthResponse
 from app.services.payment import build_payment_data
+from app.services.qr_generator import has_gost_payment_details
 from app.storage import storage
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -117,17 +118,37 @@ def guest_payment_page(room_id: str, participant_id: str) -> HTMLResponse:
         participant.name if participant is not None else "Участник не найден"
     )
 
-    if participant is not None and amount > 0:
+    has_gost = has_gost_payment_details(room.payment_details)
+    has_payment_method = has_gost or bool(room.payment_url)
+
+    if participant is not None and amount > 0 and has_payment_method:
         payment = build_payment_data(room, participant)
+        if has_gost:
+            qr_alt = "Платёжный QR-код по ГОСТ Р 56042-2014"
+            qr_hint = "Отсканируйте QR-код в приложении банка"
+            link_label = "Открыть ссылку на перевод"
+        else:
+            qr_alt = "QR-код для перехода к оплате в банк"
+            qr_hint = "Отсканируйте QR-код камерой или перейдите по кнопке ниже"
+            link_label = "Перейти к оплате в банк"
+
         payment_block = (
             '<div class="qr-frame">'
             '<img class="qr-image" '
             f'src="data:image/png;base64,{payment.qr_code_base64}" '
-            'alt="Платёжный QR-код по ГОСТ Р 56042-2014" />'
+            f'alt="{qr_alt}" />'
             "</div>"
-            '<p class="muted small">Отсканируйте QR-код в приложении банка</p>'
+            f'<p class="muted small">{qr_hint}</p>'
+        )
+    elif participant is not None and amount > 0:
+        link_label = ""
+        payment_block = (
+            '<p class="muted" id="pay-message">'
+            "Организатор ещё не настроил реквизиты для оплаты."
+            "</p>"
         )
     else:
+        link_label = ""
         payment_block = (
             '<p class="muted" id="pay-message">'
             "Сумма долга равна 0 ₽ — перевод не требуется. "
@@ -141,7 +162,7 @@ def guest_payment_page(room_id: str, participant_id: str) -> HTMLResponse:
         transfer_link = (
             '<a id="transfer-link" class="btn btn-primary btn-block" '
             f'href="{safe_url}" target="_blank" rel="noopener noreferrer">'
-            "Открыть ссылку на перевод</a>"
+            f"{link_label}</a>"
         )
 
     return HTMLResponse(

@@ -28,7 +28,7 @@ export interface ParticipantDto {
 export interface RoomStateDto {
   room_id: string;
   owner_name: string;
-  payment_details: PaymentDetailsPayload;
+  payment_details: PaymentDetailsPayload | null;
   items: ReceiptItemDto[];
   participants: ParticipantDto[];
   total_amount: number;
@@ -137,13 +137,30 @@ export const splitBillApi = {
 
   createRoom: (
     ownerName: string,
-    paymentDetails: PaymentDetailsPayload,
+    paymentDetails?: PaymentDetailsPayload | null,
     paymentUrl?: string | null
   ) =>
     request<CreateRoomResponse>("/rooms", {
       method: "POST",
       body: JSON.stringify({
         owner_name: ownerName,
+        payment_details: paymentDetails ?? null,
+        payment_url: paymentUrl?.trim() || null,
+      }),
+    }),
+
+  updatePayment: (
+    roomId: string,
+    ownerToken: string,
+    paymentDetails: PaymentDetailsPayload | null,
+    paymentUrl?: string | null
+  ) =>
+    request<RoomStateDto>(`/rooms/${encodeURIComponent(roomId)}/payment`, {
+      method: "PUT",
+      headers: {
+        "X-Owner-Token": ownerToken,
+      },
+      body: JSON.stringify({
         payment_details: paymentDetails,
         payment_url: paymentUrl?.trim() || null,
       }),

@@ -1,9 +1,18 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useCallback, useEffect, useState } from "react";
 
-import { RoomStateDto, splitBillApi } from "../api/client";
+import { PaymentDetailsPayload, RoomStateDto, splitBillApi } from "../api/client";
 
 const SESSION_KEY = "fairsplit.organizer.session";
+const PAYMENT_SETTINGS_KEY = "fairsplit.organizer.payment_settings";
+
+export type PaymentMode = "link" | "gost";
+
+export interface SavedPaymentSettings {
+  mode: PaymentMode;
+  paymentUrl: string;
+  paymentDetails: PaymentDetailsPayload | null;
+}
 
 export interface OrganizerSession {
   roomId: string;
@@ -55,6 +64,29 @@ export async function saveSession(session: OrganizerSession): Promise<void> {
 
 export async function clearSession(): Promise<void> {
   await AsyncStorage.removeItem(SESSION_KEY);
+}
+
+export async function loadPaymentSettings(): Promise<SavedPaymentSettings | null> {
+  try {
+    const raw = await AsyncStorage.getItem(PAYMENT_SETTINGS_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Partial<SavedPaymentSettings>;
+    return {
+      mode: parsed.mode === "gost" ? "gost" : "link",
+      paymentUrl: typeof parsed.paymentUrl === "string" ? parsed.paymentUrl : "",
+      paymentDetails: parsed.paymentDetails ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function savePaymentSettings(
+  settings: SavedPaymentSettings
+): Promise<void> {
+  await AsyncStorage.setItem(PAYMENT_SETTINGS_KEY, JSON.stringify(settings));
 }
 
 /** Загружает комнату и позволяет обновить её после изменений. */

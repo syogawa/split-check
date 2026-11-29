@@ -44,10 +44,14 @@ export function QrCodeModal({ payment, onClose }: QrCodeModalProps) {
               Перевод по реквизитам. Оплата не подтверждается автоматически.
             </Text>
 
-            <Text style={styles.label}>Платёжная строка (ГОСТ)</Text>
-            <Text selectable style={styles.payload}>
-              {payment.gost_payload}
-            </Text>
+            {payment.gost_payload ? (
+              <>
+                <Text style={styles.label}>Платёжная строка (ГОСТ)</Text>
+                <Text selectable style={styles.payload}>
+                  {payment.gost_payload}
+                </Text>
+              </>
+            ) : null}
 
             {payment.payment_url ? (
               <TouchableOpacity

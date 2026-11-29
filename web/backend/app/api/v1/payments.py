@@ -35,4 +35,10 @@ def get_payment_data(room_id: str, participant_id: str) -> PaymentQRResponse:
             detail="Participant has nothing to pay (total_owed is 0)",
         )
 
-    return build_payment_data(room, participant)
+    try:
+        return build_payment_data(room, participant)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc

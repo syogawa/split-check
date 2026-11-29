@@ -1108,3 +1108,82 @@ def test_gost_qr_uses_decimal_kopecks_precision() -> None:
         amount_rub=19.995,
     )
     assert "|Sum=2000|" in payload
+
+
+def test_generate_payment_qr_supports_gost_and_payment_url() -> None:
+    """generate_payment_qr кодирует ГОСТ-строку или безопасный payment_url."""
+    import base64
+
+    from app.schemas import PaymentDetails
+    from app.services.qr_generator import generate_payment_qr
+
+    gost_payload, gost_qr = generate_payment_qr(
+        payment_details=PaymentDetails(**SAMPLE_PAYMENT_DETAILS),
+        amount_rub=123.45,
+    )
+    assert gost_payload.startswith("ST00012|")
+    assert "|Sum=12345|" in gost_payload
+    assert base64.b64decode(gost_qr).startswith(b"\x89PNG")
+
+    link_payload, link_qr = generate_payment_qr(
+        payment_details=None,
+        amount_rub=123.45,
+        payment_url="https://www.tinkoff.ru/rm/test123",
+    )
+    assert link_payload == ""
+    assert base64.b64decode(link_qr).startswith(b"\x89PNG")
+    assert link_qr != gost_qr
+
+    with pytest.raises(ValueError):
+        generate_payment_qr(
+            payment_details=None,
+            amount_rub=123.45,
+            payment_url="javascript:alert(1)",
+        )
+
+    with pytest.raises(ValueError):
+        generate_payment_qr(payment_details=None, amount_rub=123.45, payment_url=None)
+
+
+def test_create_room_without_payment_details_and_update_payment_url_flow(
+    client: TestClient,
+) -> None:
+    """Комната создаётся только с именем, а ссылка оплаты настраивается на этапе оплаты."""
+    create_resp = client.post("/api/v1/rooms", json={"owner_name": "Алексей"})
+    assert create_resp.status_code == 201
+    room = create_resp.json()
+    room_id = room["room_id"]
+    owner_id = room["owner_participant_id"]
+
+    unauth_resp = client.put(
+        f"/api/v1/rooms/{room_id}/payment",
+        json={"payment_url": "https://pay.example.com/bank/123"},
+    )
+    assert unauth_resp.status_code == 403
+
+    update_resp = client.put(
+        f"/api/v1/rooms/{room_id}/payment",
+        headers={"X-Owner-Token": room["owner_token"]},
+        json={"payment_url": "https://pay.example.com/bank/123"},
+    )
+    assert update_resp.status_code == 200
+    assert update_resp.json()["payment_url"] == "https://pay.example.com/bank/123"
+    assert update_resp.json()["payment_details"] is None
+
+    _give_owner_debt(client, room, 250.5)
+
+    pay_resp = client.get(f"/api/v1/rooms/{room_id}/pay/{owner_id}")
+    assert pay_resp.status_code == 200
+    pay_data = pay_resp.json()
+    assert pay_data["total_owed"] == 250.5
+    assert pay_data["gost_payload"] == ""
+    assert pay_data["payment_url"] == "https://pay.example.com/bank/123"
+    assert pay_data["qr_code_base64"]
+
+    page = client.get(f"/r/{room_id}/pay/{owner_id}")
+    assert page.status_code == 200
+    html = page.text
+    assert "250.50 ₽" in html
+    assert "data:image/png;base64," in html
+    assert "Перейти к оплате в банк" in html
+    assert 'href="https://pay.example.com/bank/123"' in html

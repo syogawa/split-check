@@ -92,8 +92,8 @@ class RoomState(BaseModel):
 
     room_id: str = Field(..., description="Короткий код или UUID комнаты")
     owner_name: str = Field(..., min_length=1, description="Имя создателя комнаты")
-    payment_details: PaymentDetails = Field(
-        ...,
+    payment_details: PaymentDetails | None = Field(
+        default=None,
         description="Платёжные реквизиты создателя комнаты",
     )
     items: list[ReceiptItem] = Field(
@@ -130,8 +130,8 @@ class CreateRoomRequest(BaseModel):
         description="Имя организатора (владельца чека)",
         examples=["Алексей"],
     )
-    payment_details: PaymentDetails = Field(
-        ...,
+    payment_details: PaymentDetails | None = Field(
+        default=None,
         description="Реквизиты для приёма переводов от участников",
     )
     payment_url: str | None = Field(
@@ -163,6 +163,25 @@ class CreateRoomResponse(BaseModel):
         description="Публичная ссылка на гостевую страницу комнаты",
         examples=["https://fairsplit.example/r/ABC234"],
     )
+
+
+class UpdatePaymentRequest(BaseModel):
+    """Запрос на обновление платёжных реквизитов комнаты организатором."""
+
+    payment_details: PaymentDetails | None = Field(
+        default=None,
+        description="ГОСТ-реквизиты для автоподстановки суммы",
+    )
+    payment_url: str | None = Field(
+        default=None,
+        description="Необязательная ссылка на перевод для гостей комнаты",
+        examples=["https://pay.example.com/transfer/abc123"],
+    )
+
+    @field_validator("payment_url")
+    @classmethod
+    def _check_payment_url(cls, value: str | None) -> str | None:
+        return _validated_payment_url(value)
 
 
 class UpdateItemsRequest(BaseModel):

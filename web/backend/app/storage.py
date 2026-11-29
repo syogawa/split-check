@@ -212,7 +212,7 @@ class BaseRoomStorage(ABC):
     def create_room(
         self,
         owner_name: str,
-        payment_details: PaymentDetails,
+        payment_details: PaymentDetails | None = None,
         payment_url: str | None = None,
     ) -> RoomState:
         """Создаёт новую комнату вместе с участником-организатором."""
@@ -249,6 +249,16 @@ class BaseRoomStorage(ABC):
         items: list[ReceiptItem],
     ) -> RoomState:
         """Заменяет позиции чека по запросу организатора."""
+
+    @abstractmethod
+    def update_payment(
+        self,
+        room_id: str,
+        owner_token: str | None,
+        payment_details: PaymentDetails | None = None,
+        payment_url: str | None = None,
+    ) -> RoomState:
+        """Обновляет платёжные реквизиты комнаты по запросу организатора."""
 
     @abstractmethod
     def toggle_claim(
@@ -290,7 +300,7 @@ class InMemoryRoomStorage(BaseRoomStorage):
     def create_room(
         self,
         owner_name: str,
-        payment_details: PaymentDetails,
+        payment_details: PaymentDetails | None = None,
         payment_url: str | None = None,
     ) -> RoomState:
         """Создаёт новую комнату и сохраняет её в памяти."""
@@ -356,6 +366,20 @@ class InMemoryRoomStorage(BaseRoomStorage):
         room = self._get_room_or_raise(room_id)
         self._validate_owner_token(self._owner_tokens.get(room.room_id), owner_token)
         self._apply_items(room, items)
+        return room
+
+    def update_payment(
+        self,
+        room_id: str,
+        owner_token: str | None,
+        payment_details: PaymentDetails | None = None,
+        payment_url: str | None = None,
+    ) -> RoomState:
+        """Обновляет платёжные реквизиты комнаты по запросу организатора."""
+        room = self._get_room_or_raise(room_id)
+        self._validate_owner_token(self._owner_tokens.get(room.room_id), owner_token)
+        room.payment_details = payment_details
+        room.payment_url = payment_url
         return room
 
     def toggle_claim(
@@ -512,7 +536,7 @@ class SQLiteRoomStorage(BaseRoomStorage):
     def create_room(
         self,
         owner_name: str,
-        payment_details: PaymentDetails,
+        payment_details: PaymentDetails | None = None,
         payment_url: str | None = None,
     ) -> RoomState:
         """Создаёт комнату с уникальным кодом в транзакции."""
@@ -613,6 +637,22 @@ class SQLiteRoomStorage(BaseRoomStorage):
             room, stored_token = self._get_room_record_or_raise(connection, room_id)
             self._validate_owner_token(stored_token, owner_token)
             self._apply_items(room, items)
+            self._save_room(connection, room, stored_token)
+            return room
+
+    def update_payment(
+        self,
+        room_id: str,
+        owner_token: str | None,
+        payment_details: PaymentDetails | None = None,
+        payment_url: str | None = None,
+    ) -> RoomState:
+        """Атомарно обновляет платёжные реквизиты комнаты по запросу организатора."""
+        with self._transaction() as connection:
+            room, stored_token = self._get_room_record_or_raise(connection, room_id)
+            self._validate_owner_token(stored_token, owner_token)
+            room.payment_details = payment_details
+            room.payment_url = payment_url
             self._save_room(connection, room, stored_token)
             return room
 
@@ -763,7 +803,7 @@ class PostgresRoomStorage(BaseRoomStorage):
     def create_room(
         self,
         owner_name: str,
-        payment_details: PaymentDetails,
+        payment_details: PaymentDetails | None = None,
         payment_url: str | None = None,
     ) -> RoomState:
         """Создаёт комнату с уникальным кодом в PostgreSQL."""
@@ -857,6 +897,24 @@ class PostgresRoomStorage(BaseRoomStorage):
             self._save_room(cursor, room, stored_token)
             return room
 
+    def update_payment(
+        self,
+        room_id: str,
+        owner_token: str | None,
+        payment_details: PaymentDetails | None = None,
+        payment_url: str | None = None,
+    ) -> RoomState:
+        """Атомарно обновляет платёжные реквизиты комнаты в PostgreSQL."""
+        with self._transaction() as connection, connection.cursor() as cursor:
+            room, stored_token = self._get_room_record_or_raise(
+                cursor, room_id, for_update=True
+            )
+            self._validate_owner_token(stored_token, owner_token)
+            room.payment_details = payment_details
+            room.payment_url = payment_url
+            self._save_room(cursor, room, stored_token)
+            return room
+
     def toggle_claim(
         self,
         room_id: str,
@@ -930,7 +988,7 @@ class RoomStorageRouter(BaseRoomStorage):
     def create_room(
         self,
         owner_name: str,
-        payment_details: PaymentDetails,
+        payment_details: PaymentDetails | None = None,
         payment_url: str | None = None,
     ) -> RoomState:
         return self._active().create_room(owner_name, payment_details, payment_url)
@@ -960,6 +1018,17 @@ class RoomStorageRouter(BaseRoomStorage):
         items: list[ReceiptItem],
     ) -> RoomState:
         return self._active().replace_items(room_id, owner_token, items)
+
+    def update_payment(
+        self,
+        room_id: str,
+        owner_token: str | None,
+        payment_details: PaymentDetails | None = None,
+        payment_url: str | None = None,
+    ) -> RoomState:
+        return self._active().update_payment(
+            room_id, owner_token, payment_details, payment_url
+        )
 
     def toggle_claim(
         self,

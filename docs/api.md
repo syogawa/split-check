@@ -4,16 +4,17 @@
 
 ## Комнаты и участники
 
-- `POST /api/v1/rooms` — создаёт комнату и участника-организатора. Тело: `owner_name`, `payment_details`, необязательный `payment_url` (только `http://` или `https://`, иначе `422`; `javascript:` и другие схемы отклоняются). Ответ `201`: `room_id`, `owner_participant_id`, `owner_token`, `share_url` вида `{PUBLIC_BASE_URL}/r/{room_id}`.
+- `POST /api/v1/rooms` — создаёт комнату и участника-организатора. Тело: `owner_name`, необязательные `payment_details` и `payment_url` (только `http://` или `https://`, иначе `422`; `javascript:` и другие схемы отклоняются). Ответ `201`: `room_id`, `owner_participant_id`, `owner_token`, `share_url` вида `{PUBLIC_BASE_URL}/r/{room_id}`.
 - `GET /api/v1/rooms/{room_id}` — полное состояние комнаты (`RoomState`), включая `payment_url` и список участников (`owner_token` не возвращается).
 - `PUT /api/v1/rooms/{room_id}/items` — заменяет весь список позиций чека. Требует заголовок `X-Owner-Token` (при отсутствии или несовпадении возвращает `403`). Тело: `items` (и необязательный `owner_participant_id`). Пересчитывает `total_amount` и доли, сбрасывает `is_paid`, удаляет claim'ы участников, которых нет в комнате.
+- `PUT /api/v1/rooms/{room_id}/payment` — обновляет платёжные реквизиты комнаты (`payment_details` и/или `payment_url`). Требует заголовок `X-Owner-Token` (`403` при отсутствии или несовпадении).
 - `POST /api/v1/auth/guest` — сразу создаёт участника в комнате. Тело: `room_id`, `name`. Ответ: `participant_id`, `name`. Это не сессия и не токен: JWT нет.
 - `POST /api/v1/rooms/{room_id}/receipt` — загрузка фото чека, сохранение в `RECEIPTS_DIR`, OCR (`google/gemini-2.5-flash`) напрямую, без очереди. Требует заголовок `X-Owner-Token` (`403` при отсутствии или несовпадении). При ошибке распознавания состояние комнаты не меняется, а ответ содержит `detail: {"code": "OCR_FAILED", "message": "...", "retryable": bool}`: `503` для таймаута/сети/429/5xx (можно «Повторить»), `422` для нечитаемого фото или некорректного ответа модели.
 - `POST /api/v1/rooms/{room_id}/claim` — выбор/снятие позиции чека участником.
 
 ## Оплата
 
-- `GET /api/v1/rooms/{room_id}/pay/{participant_id}` — только данные для оплаты: `total_owed`, `gost_payload`, `qr_code_base64` и, если организатор задал `payment_url`, это поле со ссылкой на перевод. QR формируется по ГОСТ Р 56042-2014 (`ST00012|...`), но платёж в банке не создаётся.
+- `GET /api/v1/rooms/{room_id}/pay/{participant_id}` — только данные для оплаты: `total_owed`, `gost_payload`, `qr_code_base64` и, если организатор задал `payment_url`, это поле со ссылкой на перевод. Если заполнены `payment_details`, QR формируется по ГОСТ Р 56042-2014 (`ST00012|...`); если ГОСТ-реквизиты не заполнены, но задана ссылка `payment_url`, в QR-код кодируется сама ссылка `payment_url`, а `gost_payload` равен `""`. Платёж в банке не создаётся.
 - `POST /api/v1/rooms/{room_id}/pay/{participant_id}/confirm` — удалён, возвращает `404`.
 - `POST /api/v1/webhooks/payment` — удалён, возвращает `404`.
 
