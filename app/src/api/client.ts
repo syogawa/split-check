@@ -1,5 +1,16 @@
-export const API_V1_BASE_URL =
-  process.env.EXPO_PUBLIC_API_URL || "http://localhost:8000/api/v1";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+
+import { normalizeRoomCode } from "../utils/format";
+import {
+  calculateRoomSplit,
+  fromKopecks,
+  toKopecks,
+} from "../utils/split";
+
+const ROOMS_STORAGE_KEY = "fairsplit.rooms.v1";
+export const DEMO_ROOM_ID = "K7M2QP";
+export const DEMO_OWNER_TOKEN = "demo-owner-token";
+export const DEMO_OWNER_PARTICIPANT_ID = "p-anna";
 
 export interface PaymentDetailsPayload {
   recipient_name: string;
@@ -33,6 +44,8 @@ export interface RoomStateDto {
   participants: ParticipantDto[];
   total_amount: number;
   payment_url: string | null;
+  round_to_ruble?: boolean;
+  rounding_delta?: number;
 }
 
 export interface CreateRoomResponse {
@@ -54,7 +67,7 @@ export interface PaymentQRDto {
   payment_url: string | null;
 }
 
-/** Файл фото чека в формате, ожидаемом FormData React Native. */
+/** Файл фото чека (локальный визуальный шаг без отправки на сервер). */
 export interface ReceiptFile {
   uri: string;
   name: string;
@@ -81,156 +94,445 @@ export class ApiError extends Error {
   }
 }
 
-function parseApiError(text: string, status: number): ApiError {
-  try {
-    const parsed = JSON.parse(text) as { detail?: unknown };
-    const detail = parsed.detail;
-
-    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-      const payload = detail as ApiErrorPayload;
-      return new ApiError(
-        payload.message || "Ошибка запроса к серверу",
-        status,
-        payload
-      );
-    }
-    if (typeof detail === "string" && detail) {
-      return new ApiError(detail, status);
-    }
-    if (Array.isArray(detail)) {
-      const message = detail
-        .map((entry) => {
-          if (entry && typeof entry === "object" && "msg" in entry) {
-            return String((entry as { msg: unknown }).msg);
-          }
-          return String(entry);
-        })
-        .join("; ");
-      return new ApiError(message || "Ошибка валидации запроса", status);
-    }
-  } catch {
-    // Ответ не JSON — покажем его как есть.
-  }
-  return new ApiError(
-    `API ${status}: ${text.slice(0, 200) || "пустой ответ"}`,
-    status
-  );
+interface StoredRoomRecord {
+  owner_token: string;
+  owner_participant_id: string;
+  share_url: string;
+  state: RoomStateDto;
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_V1_BASE_URL}${path}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(options?.headers || {}),
-    },
-  });
-
-  if (!response.ok) {
-    throw parseApiError(await response.text(), response.status);
+function generateRoomCode(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "";
+  for (let i = 0; i < 6; i++) {
+    code += alphabet[Math.floor(Math.random() * alphabet.length)];
   }
-  return (await response.json()) as T;
+  return code;
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 7)}`;
+}
+
+export function buildDemoReceiptItems(): ReceiptItemDto[] {
+  return [
+    {
+      id: generateId("item"),
+      name: "Пицца Маргарита",
+      price: 690,
+      quantity: 1,
+      claimed_by: [],
+    },
+    {
+      id: generateId("item"),
+      name: "Паста Карбонара",
+      price: 540,
+      quantity: 1,
+      claimed_by: [],
+    },
+    {
+      id: generateId("item"),
+      name: "Лимонад Манго-Маракуйя",
+      price: 320,
+      quantity: 2,
+      claimed_by: [],
+    },
+    {
+      id: generateId("item"),
+      name: "Чизкейк Нью-Йорк",
+      price: 340,
+      quantity: 1,
+      claimed_by: [],
+    },
+  ];
+}
+
+function recalculateRoomState(state: RoomStateDto): RoomStateDto {
+  const roundToRuble = Boolean(state.round_to_ruble);
+  const split = calculateRoomSplit(
+    state.items,
+    state.participants,
+    roundToRuble
+  );
+
+  const participants = state.participants.map((p) => ({
+    ...p,
+    total_owed: fromKopecks(split.amountsKopecks[p.id] ?? 0),
+  }));
+
+  return {
+    ...state,
+    participants,
+    total_amount: fromKopecks(split.totalKopecks),
+    round_to_ruble: roundToRuble,
+    rounding_delta: fromKopecks(split.roundingDeltaKopecks),
+  };
+}
+
+function buildDemoRoomRecord(): StoredRoomRecord {
+  const initialState: RoomStateDto = {
+    room_id: DEMO_ROOM_ID,
+    owner_name: "Анна",
+    payment_details: {
+      recipient_name: "Анна С.",
+      personal_acc: "40817810099910004312",
+      bank_name: "ПАО Сбербанк",
+      bic: "044525225",
+      corresp_acc: "30101810400000000225",
+      purpose: "Возврат долга по чеку K7M2QP (FairSplit)",
+    },
+    items: [
+      {
+        id: "demo-1",
+        name: "Пицца Маргарита",
+        price: 690,
+        quantity: 1,
+        claimed_by: ["p-anna", "p-boris"],
+      },
+      {
+        id: "demo-2",
+        name: "Паста Карбонара",
+        price: 540,
+        quantity: 1,
+        claimed_by: ["p-boris"],
+      },
+      {
+        id: "demo-3",
+        name: "Лимонад Манго-Маракуйя",
+        price: 320,
+        quantity: 2,
+        claimed_by: ["p-anna", "p-viktor"],
+      },
+      {
+        id: "demo-4",
+        name: "Чизкейк Нью-Йорк",
+        price: 340,
+        quantity: 1,
+        claimed_by: ["p-viktor"],
+      },
+    ],
+    participants: [
+      { id: "p-anna", name: "Анна", total_owed: 0, is_paid: true },
+      { id: "p-boris", name: "Борис", total_owed: 0, is_paid: true },
+      { id: "p-viktor", name: "Виктор", total_owed: 0, is_paid: false },
+    ],
+    total_amount: 0,
+    payment_url: null,
+    round_to_ruble: false,
+  };
+
+  return {
+    owner_token: DEMO_OWNER_TOKEN,
+    owner_participant_id: DEMO_OWNER_PARTICIPANT_ID,
+    share_url: `https://fairsplit.app/r/${DEMO_ROOM_ID}`,
+    state: recalculateRoomState(initialState),
+  };
+}
+
+async function readRoomsMap(): Promise<Record<string, StoredRoomRecord>> {
+  let rooms: Record<string, StoredRoomRecord> = {};
+  try {
+    const raw = await AsyncStorage.getItem(ROOMS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, StoredRoomRecord>;
+      if (parsed && typeof parsed === "object") {
+        rooms = parsed;
+      }
+    }
+  } catch {
+    rooms = {};
+  }
+
+  if (!rooms[DEMO_ROOM_ID]) {
+    rooms[DEMO_ROOM_ID] = buildDemoRoomRecord();
+    await AsyncStorage.setItem(ROOMS_STORAGE_KEY, JSON.stringify(rooms));
+  }
+  return rooms;
+}
+
+async function writeRoomsMap(
+  rooms: Record<string, StoredRoomRecord>
+): Promise<void> {
+  await AsyncStorage.setItem(ROOMS_STORAGE_KEY, JSON.stringify(rooms));
+}
+
+async function requireRoomRecord(roomId: string): Promise<{
+  rooms: Record<string, StoredRoomRecord>;
+  record: StoredRoomRecord;
+  normalizedId: string;
+}> {
+  const normalizedId = normalizeRoomCode(roomId);
+  const rooms = await readRoomsMap();
+  const record = rooms[normalizedId];
+  if (!record) {
+    throw new ApiError(`Комната ${normalizedId} не найдена`, 404, {
+      code: "ROOM_NOT_FOUND",
+    });
+  }
+  return { rooms, record, normalizedId };
+}
+
+function buildGostPayload(
+  details: PaymentDetailsPayload | null,
+  amountRub: number,
+  roomId: string
+): string {
+  if (!details) {
+    return "";
+  }
+  const sumKopecks = toKopecks(amountRub);
+  const parts = [
+    "ST00012",
+    `Name=${details.recipient_name}`,
+    `PersonalAcc=${details.personal_acc}`,
+    `BankName=${details.bank_name}`,
+    `BIC=${details.bic}`,
+    `CorrespAcc=${details.corresp_acc}`,
+    `Sum=${sumKopecks}`,
+    `Purpose=${details.purpose || `Возврат долга по чеку ${roomId} (FairSplit)`}`,
+  ];
+  return parts.join("|");
 }
 
 export const splitBillApi = {
-  health: () => request<{ status: string; service: string }>("/health"),
+  getDemoSession: () => ({
+    roomId: DEMO_ROOM_ID,
+    ownerParticipantId: DEMO_OWNER_PARTICIPANT_ID,
+    ownerToken: DEMO_OWNER_TOKEN,
+    shareUrl: `https://fairsplit.app/r/${DEMO_ROOM_ID}`,
+  }),
 
-  createRoom: (
+  createRoom: async (
     ownerName: string,
     paymentDetails?: PaymentDetailsPayload | null,
     paymentUrl?: string | null
-  ) =>
-    request<CreateRoomResponse>("/rooms", {
-      method: "POST",
-      body: JSON.stringify({
-        owner_name: ownerName,
-        payment_details: paymentDetails ?? null,
-        payment_url: paymentUrl?.trim() || null,
-      }),
-    }),
+  ): Promise<CreateRoomResponse> => {
+    const rooms = await readRoomsMap();
+    let roomId = generateRoomCode();
+    while (rooms[roomId]) {
+      roomId = generateRoomCode();
+    }
+    const ownerParticipantId = generateId("p");
+    const ownerToken = generateId("tok");
+    const shareUrl = `https://fairsplit.app/r/${roomId}`;
+    const trimmedOwner = ownerName.trim() || "Организатор";
 
-  updatePayment: (
+    const state = recalculateRoomState({
+      room_id: roomId,
+      owner_name: trimmedOwner,
+      payment_details: paymentDetails ?? null,
+      items: [],
+      participants: [
+        {
+          id: ownerParticipantId,
+          name: trimmedOwner,
+          total_owed: 0,
+          is_paid: true,
+        },
+      ],
+      total_amount: 0,
+      payment_url: paymentUrl?.trim() || null,
+      round_to_ruble: false,
+    });
+
+    rooms[roomId] = {
+      owner_token: ownerToken,
+      owner_participant_id: ownerParticipantId,
+      share_url: shareUrl,
+      state,
+    };
+    await writeRoomsMap(rooms);
+
+    return {
+      room_id: roomId,
+      owner_participant_id: ownerParticipantId,
+      owner_token: ownerToken,
+      share_url: shareUrl,
+    };
+  },
+
+  updatePayment: async (
     roomId: string,
-    ownerToken: string,
+    _ownerToken: string,
     paymentDetails: PaymentDetailsPayload | null,
     paymentUrl?: string | null
-  ) =>
-    request<RoomStateDto>(`/rooms/${encodeURIComponent(roomId)}/payment`, {
-      method: "PUT",
-      headers: {
-        "X-Owner-Token": ownerToken,
-      },
-      body: JSON.stringify({
-        payment_details: paymentDetails,
-        payment_url: paymentUrl?.trim() || null,
-      }),
-    }),
+  ): Promise<RoomStateDto> => {
+    const { rooms, record } = await requireRoomRecord(roomId);
+    record.state = recalculateRoomState({
+      ...record.state,
+      payment_details: paymentDetails,
+      payment_url: paymentUrl?.trim() || null,
+    });
+    await writeRoomsMap(rooms);
+    return record.state;
+  },
 
-  getRoom: (roomId: string) =>
-    request<RoomStateDto>(`/rooms/${encodeURIComponent(roomId)}`),
+  getRoom: async (roomId: string): Promise<RoomStateDto> => {
+    const { record } = await requireRoomRecord(roomId);
+    record.state = recalculateRoomState(record.state);
+    return record.state;
+  },
+
+  loadDemoReceipt: async (roomId: string): Promise<RoomStateDto> => {
+    const { rooms, record } = await requireRoomRecord(roomId);
+    const demoItems = buildDemoReceiptItems();
+    record.state = recalculateRoomState({
+      ...record.state,
+      items: demoItems,
+    });
+    await writeRoomsMap(rooms);
+    return record.state;
+  },
 
   uploadReceipt: async (
     roomId: string,
-    ownerToken: string,
-    file: ReceiptFile
-  ) => {
-    const formData = new FormData();
-    formData.append("file", file as unknown as Blob);
-
-    const response = await fetch(
-      `${API_V1_BASE_URL}/rooms/${encodeURIComponent(roomId)}/receipt`,
-      {
-        method: "POST",
-        headers: {
-          "X-Owner-Token": ownerToken,
-        },
-        body: formData,
-      }
-    );
-    if (!response.ok) {
-      throw parseApiError(await response.text(), response.status);
-    }
-    return (await response.json()) as RoomStateDto;
+    _ownerToken: string,
+    _file?: ReceiptFile
+  ): Promise<RoomStateDto> => {
+    return splitBillApi.loadDemoReceipt(roomId);
   },
 
-  updateItems: (
+  updateItems: async (
     roomId: string,
-    ownerToken: string,
+    _ownerToken: string,
     items: ReceiptItemDto[]
-  ) =>
-    request<RoomStateDto>(`/rooms/${encodeURIComponent(roomId)}/items`, {
-      method: "PUT",
-      headers: {
-        "X-Owner-Token": ownerToken,
-      },
-      body: JSON.stringify({
-        items,
-      }),
-    }),
+  ): Promise<RoomStateDto> => {
+    const { rooms, record } = await requireRoomRecord(roomId);
+    const validIds = new Set(record.state.participants.map((p) => p.id));
+    const sanitized = items.map((item) => ({
+      ...item,
+      claimed_by: item.claimed_by.filter((id) => validIds.has(id)),
+    }));
+    record.state = recalculateRoomState({
+      ...record.state,
+      items: sanitized,
+    });
+    await writeRoomsMap(rooms);
+    return record.state;
+  },
 
-  claimItem: (
+  setRoundToRuble: async (
+    roomId: string,
+    roundToRuble: boolean
+  ): Promise<RoomStateDto> => {
+    const { rooms, record } = await requireRoomRecord(roomId);
+    record.state = recalculateRoomState({
+      ...record.state,
+      round_to_ruble: roundToRuble,
+    });
+    await writeRoomsMap(rooms);
+    return record.state;
+  },
+
+  claimItem: async (
     roomId: string,
     itemId: string,
     participantId: string,
     participantName?: string
-  ) =>
-    request<RoomStateDto>(`/rooms/${encodeURIComponent(roomId)}/claim`, {
-      method: "POST",
-      body: JSON.stringify({
-        item_id: itemId,
-        participant_id: participantId,
-        participant_name: participantName,
-      }),
-    }),
+  ): Promise<RoomStateDto> => {
+    const { rooms, record } = await requireRoomRecord(roomId);
+    const exists = record.state.participants.some((p) => p.id === participantId);
+    if (!exists && participantName?.trim()) {
+      record.state.participants = [
+        ...record.state.participants,
+        {
+          id: participantId,
+          name: participantName.trim(),
+          total_owed: 0,
+          is_paid: false,
+        },
+      ];
+    }
 
-  createGuest: (roomId: string, name: string) =>
-    request<GuestAuthResponse>("/auth/guest", {
-      method: "POST",
-      body: JSON.stringify({ room_id: roomId, name }),
-    }),
+    record.state.items = record.state.items.map((item) => {
+      if (item.id !== itemId) {
+        return item;
+      }
+      const hasClaim = item.claimed_by.includes(participantId);
+      return {
+        ...item,
+        claimed_by: hasClaim
+          ? item.claimed_by.filter((id) => id !== participantId)
+          : [...item.claimed_by, participantId],
+      };
+    });
 
-  getPaymentData: (roomId: string, participantId: string) =>
-    request<PaymentQRDto>(
-      `/rooms/${encodeURIComponent(roomId)}/pay/${encodeURIComponent(participantId)}`
-    ),
+    record.state = recalculateRoomState(record.state);
+    await writeRoomsMap(rooms);
+    return record.state;
+  },
+
+  createGuest: async (
+    roomId: string,
+    name: string
+  ): Promise<GuestAuthResponse> => {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw new ApiError("Введите имя участника", 400);
+    }
+    const { rooms, record } = await requireRoomRecord(roomId);
+    const existing = record.state.participants.find(
+      (p) => p.name.toLowerCase() === trimmed.toLowerCase()
+    );
+    if (existing) {
+      return { participant_id: existing.id, name: existing.name };
+    }
+    const participantId = generateId("p");
+    record.state = recalculateRoomState({
+      ...record.state,
+      participants: [
+        ...record.state.participants,
+        {
+          id: participantId,
+          name: trimmed,
+          total_owed: 0,
+          is_paid: false,
+        },
+      ],
+    });
+    await writeRoomsMap(rooms);
+    return { participant_id: participantId, name: trimmed };
+  },
+
+  setParticipantPaid: async (
+    roomId: string,
+    participantId: string,
+    isPaid: boolean
+  ): Promise<RoomStateDto> => {
+    const { rooms, record } = await requireRoomRecord(roomId);
+    record.state = recalculateRoomState({
+      ...record.state,
+      participants: record.state.participants.map((p) =>
+        p.id === participantId ? { ...p, is_paid: isPaid } : p
+      ),
+    });
+    await writeRoomsMap(rooms);
+    return record.state;
+  },
+
+  getPaymentData: async (
+    roomId: string,
+    participantId: string
+  ): Promise<PaymentQRDto> => {
+    const { record, normalizedId } = await requireRoomRecord(roomId);
+    const recalculated = recalculateRoomState(record.state);
+    const participant = recalculated.participants.find(
+      (p) => p.id === participantId
+    );
+    if (!participant) {
+      throw new ApiError("Участник не найден", 404);
+    }
+    return {
+      total_owed: participant.total_owed,
+      gost_payload: buildGostPayload(
+        recalculated.payment_details,
+        participant.total_owed,
+        normalizedId
+      ),
+      qr_code_base64: "",
+      payment_url: recalculated.payment_url,
+    };
+  },
 };

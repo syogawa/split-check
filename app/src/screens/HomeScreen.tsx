@@ -70,15 +70,38 @@ export function HomeScreen({ navigation }: Props) {
     }
   }
 
+  async function openDemoRoom() {
+    setError(null);
+    const demoSession = splitBillApi.getDemoSession();
+    await saveSession(demoSession);
+    setSavedSession(demoSession);
+    navigation.navigate("Payment", demoSession);
+  }
+
   return (
     <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
       <Text style={styles.title}>Новый разделённый чек</Text>
       <Text style={styles.subtitle}>
-        Создайте комнату, загрузите фото чека и отправьте ссылку гостям. Реквизиты
-        для перевода можно будет указать на этапе оплаты.
+        Создайте комнату, загрузите демо-чек или добавьте позиции вручную и
+        распределите их между участниками. Все данные сохраняются локально.
       </Text>
 
-      {savedSession ? (
+      <View style={styles.demoCard}>
+        <Text style={styles.demoTitle}>Демо-комната: K7M2QP</Text>
+        <Text style={styles.demoSubtitle}>
+          Участники: Анна, Борис, Виктор · 4 позиции · 2 210,00 ₽
+        </Text>
+        <TouchableOpacity
+          onPress={() => void openDemoRoom()}
+          style={styles.demoButton}
+        >
+          <Text style={styles.demoButtonText}>
+            Открыть демо-комнату K7M2QP
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {savedSession && savedSession.roomId !== "K7M2QP" ? (
         <View style={styles.savedSession}>
           <Text style={styles.savedTitle}>
             Прошлая комната: {savedSession.roomId}
@@ -199,5 +222,35 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     fontSize: 16,
     fontWeight: "600",
+  },
+  demoCard: {
+    backgroundColor: COLORS.surface,
+    borderColor: COLORS.primary,
+    borderRadius: 12,
+    borderWidth: 1,
+    marginBottom: SPACING.lg,
+    padding: SPACING.md,
+  },
+  demoTitle: {
+    color: COLORS.textPrimary,
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  demoSubtitle: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    marginTop: SPACING.xs,
+  },
+  demoButton: {
+    alignItems: "center",
+    backgroundColor: COLORS.primaryLight,
+    borderRadius: 8,
+    marginTop: SPACING.md,
+    padding: SPACING.sm,
+  },
+  demoButtonText: {
+    color: COLORS.primary,
+    fontSize: 14,
+    fontWeight: "700",
   },
 });

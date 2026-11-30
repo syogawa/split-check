@@ -26,17 +26,17 @@ export default function App() {
           <Stack.Screen
             component={ReceiptScreen}
             name="Receipt"
-            options={{ title: "Фото чека" }}
+            options={{ title: "Добавление чека" }}
           />
           <Stack.Screen
             component={RoomScreen}
             name="Items"
-            options={{ title: "Позиции чека" }}
+            options={{ title: "Позиции и распределение" }}
           />
           <Stack.Screen
             component={PaymentScreen}
             name="Payment"
-            options={{ title: "Оплата и ссылка" }}
+            options={{ title: "Итоги и оплата" }}
           />
         </Stack.Navigator>
       </NavigationContainer>

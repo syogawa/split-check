@@ -10,71 +10,60 @@ import {
   View,
 } from "react-native";
 
-import { ApiError, splitBillApi } from "../api/client";
+import { splitBillApi } from "../api/client";
 import { RootStackParamList } from "../navigation/types";
 import { toMessage, useOrganizerRoom } from "../store/roomStore";
 import { COLORS, SPACING } from "../theme/colors";
 import { formatRub } from "../utils/format";
 
-interface OcrFailure {
-  message: string;
-  code?: string;
-  retryable?: boolean;
-}
-
 type Props = NativeStackScreenProps<RootStackParamList, "Receipt">;
 
 export function ReceiptScreen({ route, navigation }: Props) {
-  const { roomId, ownerToken } = route.params;
-  const { room, loading, error, refresh } = useOrganizerRoom(roomId);
+  const { roomId } = route.params;
+  const { room, setRoom, loading, error, refresh } = useOrganizerRoom(roomId);
   const [uploading, setUploading] = useState(false);
-  const [ocrFailure, setOcrFailure] = useState<OcrFailure | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [photoName, setPhotoName] = useState<string | null>(null);
 
-  async function pickAndUploadReceipt() {
-    setOcrFailure(null);
-    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!permission.granted) {
-      setOcrFailure({
-        message: "Разрешите доступ к галерее, чтобы загрузить фото чека",
-      });
-      return;
+  async function loadDemoReceiptAndOpenEditor(visualFileName?: string) {
+    setActionError(null);
+    if (visualFileName) {
+      setPhotoName(visualFileName);
     }
-
-    const result = await ImagePicker.launchImageLibraryAsync({
-      allowsEditing: false,
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
-      quality: 0.8,
-    });
-    if (result.canceled || result.assets.length === 0) {
-      return;
-    }
-
-    const asset = result.assets[0];
-    setPhotoName(asset.fileName ?? "receipt.jpg");
     setUploading(true);
     try {
-      const updated = await splitBillApi.uploadReceipt(roomId, ownerToken, {
-        uri: asset.uri,
-        name: asset.fileName ?? `receipt-${Date.now()}.jpg`,
-        type: asset.mimeType ?? "image/jpeg",
-      });
-      await refresh();
-      if (updated.items.length === 0) {
-        setOcrFailure({
-          message: "Распознавание вернуло пустой список позиций. Введите их вручную.",
-        });
-      }
-    } catch (uploadFailure) {
-      const apiError =
-        uploadFailure instanceof ApiError ? uploadFailure : null;
-      setOcrFailure({
-        message: apiError?.message ?? toMessage(uploadFailure),
-        code: apiError?.code,
-        retryable: apiError?.retryable,
-      });
+      const updated = await splitBillApi.loadDemoReceipt(roomId);
+      setRoom(updated);
+      navigation.navigate("Items", route.params);
+    } catch (loadError) {
+      setActionError(toMessage(loadError));
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function pickVisualFileAndLoadDemo() {
+    setActionError(null);
+    try {
+      const permission =
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        await loadDemoReceiptAndOpenEditor("demo-receipt.jpg");
+        return;
+      }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        allowsEditing: false,
+        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        quality: 0.8,
+      });
+      if (result.canceled || result.assets.length === 0) {
+        return;
+      }
+      const asset = result.assets[0];
+      await loadDemoReceiptAndOpenEditor(asset.fileName ?? "receipt.jpg");
+    } catch {
+      await loadDemoReceiptAndOpenEditor("demo-receipt.jpg");
     }
   }
 
@@ -82,55 +71,38 @@ export function ReceiptScreen({ route, navigation }: Props) {
 
   return (
     <ScrollView contentContainerStyle={styles.container}>
-      <Text style={styles.title}>Фото чека</Text>
+      <Text style={styles.title}>Добавление чека</Text>
       <Text style={styles.subtitle}>Комната {roomId}</Text>
 
       <TouchableOpacity
         disabled={uploading}
-        onPress={() => void pickAndUploadReceipt()}
+        onPress={() => void loadDemoReceiptAndOpenEditor()}
         style={[styles.primaryButton, uploading && styles.disabledButton]}
       >
         {uploading ? (
           <ActivityIndicator color="#FFFFFF" />
         ) : (
-          <Text style={styles.primaryButtonText}>Загрузить фото чека</Text>
+          <Text style={styles.primaryButtonText}>Загрузить демо-чек</Text>
         )}
       </TouchableOpacity>
-      {photoName ? (
-        <Text style={styles.photoName}>Файл: {photoName}</Text>
-      ) : null}
 
-      <Text style={styles.sectionTitle}>Распознанные позиции</Text>
-      {ocrFailure ? (
-        <View style={styles.failureCard}>
-          <Text style={styles.failureTitle}>Не удалось распознать чек</Text>
-          <Text style={styles.failureMessage}>{ocrFailure.message}</Text>
-          <Text style={styles.failureNote}>
-            {ocrFailure.retryable
-              ? "Это похоже на временную проблему сервиса распознавания."
-              : "Попробуйте другое фото или введите позиции вручную."}
-            {"\n"}Позиции в комнате не были изменены.
-          </Text>
-          {ocrFailure.code ? (
-            <Text style={styles.failureCode}>Код ошибки: {ocrFailure.code}</Text>
-          ) : null}
-          <View style={styles.failureActions}>
-            <TouchableOpacity
-              disabled={uploading}
-              onPress={() => void pickAndUploadReceipt()}
-              style={styles.failureButton}
-            >
-              <Text style={styles.failureButtonText}>Повторить</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => navigation.navigate("Items", route.params)}
-              style={[styles.failureButton, styles.failureButtonSecondary]}
-            >
-              <Text style={styles.failureButtonTextSecondary}>Ввести вручную</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      ) : loading ? (
+      <TouchableOpacity
+        disabled={uploading}
+        onPress={() => void pickVisualFileAndLoadDemo()}
+        style={styles.secondaryButton}
+      >
+        <Text style={styles.secondaryButtonText}>
+          Выбрать файл (демо без сервера)
+        </Text>
+      </TouchableOpacity>
+
+      {photoName ? (
+        <Text style={styles.photoName}>Выбран файл: {photoName}</Text>
+      ) : null}
+      {actionError ? <Text style={styles.error}>{actionError}</Text> : null}
+
+      <Text style={styles.sectionTitle}>Позиции в комнате</Text>
+      {loading ? (
         <ActivityIndicator color={COLORS.primary} />
       ) : error ? (
         <View>
@@ -143,7 +115,7 @@ export function ReceiptScreen({ route, navigation }: Props) {
         <View style={styles.empty}>
           <Text style={styles.emptyTitle}>Позиций пока нет</Text>
           <Text style={styles.emptyText}>
-            Загрузите фото чека или добавьте позиции вручную.
+            Нажмите «Загрузить демо-чек» или добавьте позиции вручную.
           </Text>
           <TouchableOpacity
             onPress={() => navigation.navigate("Items", route.params)}
@@ -167,7 +139,9 @@ export function ReceiptScreen({ route, navigation }: Props) {
             onPress={() => navigation.navigate("Items", route.params)}
             style={styles.secondaryButton}
           >
-            <Text style={styles.secondaryButtonText}>Редактировать позиции</Text>
+            <Text style={styles.secondaryButtonText}>
+              Редактировать и распределить позиции
+            </Text>
           </TouchableOpacity>
         </View>
       )}
@@ -176,7 +150,7 @@ export function ReceiptScreen({ route, navigation }: Props) {
         onPress={() => navigation.navigate("Payment", route.params)}
         style={styles.nextButton}
       >
-        <Text style={styles.nextButtonText}>Далее: оплата и ссылка →</Text>
+        <Text style={styles.nextButtonText}>Далее: итоги и оплата →</Text>
       </TouchableOpacity>
     </ScrollView>
   );

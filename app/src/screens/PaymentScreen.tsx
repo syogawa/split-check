@@ -53,7 +53,7 @@ function hasFilledGostDetails(details: PaymentDetailsPayload | null): boolean {
 
 type Props = NativeStackScreenProps<RootStackParamList, "Payment">;
 
-export function PaymentScreen({ route }: Props) {
+export function PaymentScreen({ route, navigation }: Props) {
   const { roomId, shareUrl, ownerParticipantId, ownerToken } = route.params;
   const { room, setRoom, loading, error, refresh } = useOrganizerRoom(roomId);
   const [mode, setMode] = useState<PaymentMode>("link");
@@ -223,6 +223,20 @@ export function PaymentScreen({ route }: Props) {
     }
   }
 
+  async function togglePaid(participantId: string, currentPaid: boolean) {
+    setActionError(null);
+    try {
+      const updated = await splitBillApi.setParticipantPaid(
+        roomId,
+        participantId,
+        !currentPaid
+      );
+      setRoom(updated);
+    } catch (paidError) {
+      setActionError(toMessage(paidError));
+    }
+  }
+
   async function copyShareUrl() {
     await Clipboard.setStringAsync(shareUrl);
     setCopied(true);
@@ -233,7 +247,21 @@ export function PaymentScreen({ route }: Props) {
       contentContainerStyle={styles.container}
       keyboardShouldPersistTaps="handled"
     >
-      <Text style={styles.title}>Оплата и ссылка для гостей</Text>
+      <Text style={styles.title}>Итоги и оплата</Text>
+      <Text style={styles.subtitle}>
+        Комната {roomId}
+        {room ? ` · Итого: ${formatRub(room.total_amount)}` : ""}
+        {room?.round_to_ruble ? " · Округление до ₽ на организатора" : ""}
+      </Text>
+
+      <TouchableOpacity
+        onPress={() => navigation.navigate("Items", route.params)}
+        style={styles.itemsLinkButton}
+      >
+        <Text style={styles.itemsLinkButtonText}>
+          ← Позиции и распределение ({room?.items.length ?? 0})
+        </Text>
+      </TouchableOpacity>
 
       <Text style={styles.sectionTitle}>Ссылка на комнату</Text>
       <TextInput
@@ -424,12 +452,24 @@ export function PaymentScreen({ route }: Props) {
       ) : (
         (room?.participants ?? []).map((participant) => (
           <View key={participant.id} style={styles.participant}>
-            <Text style={styles.participantName}>
-              {participant.name}
-              {participant.id === ownerParticipantId ? " (организатор)" : ""}
-            </Text>
+            <View style={styles.participantHeader}>
+              <Text style={styles.participantName}>
+                {participant.name}
+                {participant.id === ownerParticipantId ? " (организатор)" : ""}
+              </Text>
+              <Text
+                style={[
+                  styles.paidBadge,
+                  participant.is_paid
+                    ? styles.paidBadgeDone
+                    : styles.paidBadgePending,
+                ]}
+              >
+                {participant.is_paid ? "Оплачено ✓" : "Ожидает оплаты"}
+              </Text>
+            </View>
             <Text style={styles.participantAmount}>
-              Долг: {formatRub(participant.total_owed)}
+              К оплате: {formatRub(participant.total_owed)}
             </Text>
             <View style={styles.row}>
               <TouchableOpacity
@@ -440,21 +480,32 @@ export function PaymentScreen({ route }: Props) {
                 {qrLoadingId === participant.id ? (
                   <ActivityIndicator color="#FFFFFF" />
                 ) : (
-                  <Text style={styles.buttonText}>Показать QR</Text>
+                  <Text style={styles.buttonText}>QR / реквизиты</Text>
                 )}
               </TouchableOpacity>
               <TouchableOpacity
-                disabled={assigningId === participant.id}
-                onPress={() => void assignAllItems(participant.id)}
-                style={styles.smallSecondaryButton}
+                onPress={() => void togglePaid(participant.id, participant.is_paid)}
+                style={[
+                  styles.smallSecondaryButton,
+                  participant.is_paid && styles.paidToggleActive,
+                ]}
               >
                 <Text style={styles.link}>
-                  {assigningId === participant.id
-                    ? "Назначаем…"
-                    : "Назначить все позиции"}
+                  {participant.is_paid ? "Снять отметку" : "Отметить оплату"}
                 </Text>
               </TouchableOpacity>
             </View>
+            <TouchableOpacity
+              disabled={assigningId === participant.id}
+              onPress={() => void assignAllItems(participant.id)}
+              style={styles.assignAllLink}
+            >
+              <Text style={styles.hint}>
+                {assigningId === participant.id
+                  ? "Назначаем…"
+                  : "Назначить все позиции этому участнику"}
+              </Text>
+            </TouchableOpacity>
           </View>
         ))
       )}
@@ -476,6 +527,23 @@ const styles = StyleSheet.create({
     color: COLORS.textPrimary,
     fontSize: 22,
     fontWeight: "700",
+  },
+  subtitle: {
+    color: COLORS.textSecondary,
+    fontSize: 14,
+    marginTop: 4,
+  },
+  itemsLinkButton: {
+    alignItems: "center",
+    backgroundColor: COLORS.primaryLight,
+    borderRadius: 8,
+    marginTop: SPACING.md,
+    padding: SPACING.sm,
+  },
+  itemsLinkButtonText: {
+    color: COLORS.primary,
+    fontSize: 14,
+    fontWeight: "600",
   },
   sectionTitle: {
     color: COLORS.textPrimary,
@@ -606,9 +674,37 @@ const styles = StyleSheet.create({
     marginTop: SPACING.sm,
     padding: SPACING.md,
   },
+  participantHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    gap: SPACING.xs,
+  },
   participantName: {
     color: COLORS.textPrimary,
     fontWeight: "600",
+  },
+  paidBadge: {
+    borderRadius: 6,
+    fontSize: 11,
+    fontWeight: "700",
+    overflow: "hidden",
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  paidBadgeDone: {
+    backgroundColor: COLORS.primaryLight,
+    color: COLORS.primary,
+  },
+  paidBadgePending: {
+    backgroundColor: COLORS.background,
+    color: COLORS.textSecondary,
+  },
+  paidToggleActive: {
+    backgroundColor: COLORS.primaryLight,
+  },
+  assignAllLink: {
+    marginTop: SPACING.xs,
   },
   participantAmount: {
     color: COLORS.textSecondary,
